@@ -199,11 +199,11 @@ def tu(Ds, Ls, Res, k, h, hnear, log=print):
     """Tu's stenosis (axisymmetric_ns.run with this solver); Picard continued along Res."""
     mesh = th.tube_mesh(Ds, Ls, h, hnear, order=k)
     log(f"Tu stenosis HDG D_s = {Ds:g}, L_s = {Ls:g}, k = {k}, h = {h:g} (near {hnear:g}): {mesh.ne} elements")
-    g = CF((2 * (1 - y * y), 0))
+    g = CF((IfPos(x - th.Z_IN - 1e-9, 0, 2 * (1 - y * y)), 0))      # Tu's (6) on the inlet, 0 on the wall
     gfu, rows_ = None, []
     for Re in Res:
         mu = 2.0 / Re
-        gfu, its, _ = picard(mesh, k, mu, CF((0, 0)), g, None, gfu=gfu, log=lambda *a: None)
+        gfu, its, _ = picard(mesh, k, mu, CF((0, 0)), g, None, gfu=gfu, maxit=150, log=lambda *a: None)
         zs, tau = wall_shear(mesh, gfu, mu)
         ip = int(np.argmax(tau))
         rec = th.recirculation(zs, tau)
