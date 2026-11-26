@@ -45,9 +45,12 @@ transfer, bdf2, pruned D_h), used for both families so that they are compared li
 
 Outputs (MATLAB hemodynamics.m:668-682): the wall shear stress on Sigma,
 tau_w = -t . sigma_h n_F, n_F = (-s', 1)/|.| the exact outward normal of the fluid and
-t = (1, s')/|.| the downstream tangent (positive for forward flow), at x̄ = (x, s(x)) with sigma_h
-extrapolated from the element of D_h below x̄ (carved: the element of the vertical path; fitted:
-the element at the curved wall, a distance O(h^(k+1)) away); its peak and where; the
+t = (1, s')/|.| the downstream tangent (positive for forward flow), at the path ends
+xbar = (x_1, s(x_1)) of k + 1 Gauss points x per wall face (carved: the faces of Gamma_h; fitted:
+the curved wall faces, a distance O(h^(k+1)) from Sigma), sigma_h (whole stress) extrapolated from
+the element of x (wall_points; sampling xbar on a uniform grid instead picked, above a vertex
+column, an element touching Gamma_h only at a corner: tau_w 4.37 against 1.86); its peak and
+where; the
 recirculation zone (tau_w < 0 downstream of the throat, its end points by linear interpolation of
 the sign change); p_h = -tr(sigma_h)/2 along y = 0 and the drop DP = p(1, 0) - p(5, 0); the flux
 int_0^s(x) u_x dy through x = 1, 3, 5 (carved: u_h extrapolated into the band between Gamma_h and
@@ -66,6 +69,30 @@ Differences from MATLAB (followed otherwise):
 - The paper calls the outlet traction free; MATLAB (followed) keeps uhat_y = 0 there.
 - divfree.face_coordinate uses straight faces: on the curved faces of the fitted mesh its
   tangential row (top Legendre mode) is approximate; u** stays H(div)-conforming.
+
+Observed (steady, k = 2 unless stated; carved / fitted, relative difference; local runs of
+2026-11-27, HDG/reports/stenosis-2d-carved). No recirculation at R = 0.05, 0.10 for either drive.
+    R     drive  h      peak tau_w                 DP = p(1,0) - p(5,0)
+    0.10  mean   0.05   3.4798 / 3.5127   0.94 %   14.519 / 14.541   0.15 %
+    0.10  mean   0.025  3.5338 / 3.5176   0.46 %   14.544 / 14.541   0.02 %
+    0.10  max    0.05   12.335 / 12.837   3.9 %    52.955 / 53.712   1.4 %
+    0.10  max    0.025  13.091 / 12.927   1.27 %   53.659 / 53.712   0.10 %
+    0.10  max    0.05, k = 3   13.642 / 12.947   5.4 %    52.663 / 53.712   2.0 %
+    0.10  max    0.05, pointwise S   13.009 / 12.922   0.67 %   54.252 / 53.714   1.0 %
+    0.10  max    0.05, whole stress transferred (carved)   12.067   (fitted 12.837)
+    0.20  mean   0.05   8.1903 / 8.2120   0.26 %   29.451 / 29.591   0.47 %
+          recirculation [3.4038, 4.1284] / [3.4133, 4.1349] (0.3 %, 0.2 %)
+    0.20  max    0.05   31.299 / 32.725   4.4 %    179.69 / 184.43   2.6 %
+          recirculation [3.2801, 5.3412] / [3.2723, 5.4387] (0.2 %, 1.8 %)
+    0.05  max    0.05   7.0050 / 7.2546   3.4 %    36.322 / 36.705   1.0 %
+The fitted peak at R = 0.10, max drive, moves 0.7 % from h = 0.05 to 0.025 (12.837 -> 12.927);
+k = 3 and the pointwise S give 12.947, 12.922 at h = 0.05: the global S (tau about 400 on the
+wall faces) is what the coarse fitted mesh pays for. The carved peak is not monotone in h or k.
+Pulsatile, R = 0.10, h = 0.05, dt = 2e-3, 20 steps (t <= 0.04, inside the ramp; Picard <= 4 per
+step; 7-8 min each): peak tau_w carved / fitted 0.735 / 1.008 (27 %) at t = 0.01, 2.570 / 3.045
+(16 %) at t = 0.04; DP 147.5 / 151.3 (2.5 %), 292.5 / 294.6 (0.7 %); throat flux 0.1581 / 0.1679
+at t = 0.01 (inlet U/3 0.1674): the start-up wall layer sqrt(mu t/rho) = 0.019 at t = 0.01 is
+thinner than h and than the carve gap.
 
     python stenosis_ns.py --family fitted|carved [--h 0.05 --k 2 --R 0.1 --drive max|mean] --out F.npz
     python stenosis_ns.py --family carved --drive pulsatile --dt 2e-3 --T 0.1 --out F.npz
