@@ -109,6 +109,69 @@ def snap(mesh, phi, D, alpha=1.0, min_angle=10.0, inside=1e-6, halvings=8):
     return Mesh(mesh.ngmesh), np.array([frac[v] for v in verts])
 
 
+def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
+    """Snap-to-closest on the background mesh: on every edge cut by Gamma (phi changes sign)
+    the endpoint nearer to Gamma moves onto Gamma (its Newton projection along grad phi), then
+    inside = an absolute distance into Omega, so that it counts as a vertex of D_h. A move
+    that would invert an element or bring its minimum angle below min(min_angle, the angle
+    before) is undone (the largest move of the element first), and the other endpoint of the
+    edge is tried. D_h of the new mesh (all vertices with phi < 0) then has every vertex of
+    Gamma_h on Gamma up to inside, unless a move was refused. The mesh is modified in place;
+    returns (the new Mesh, number of snapped vertices, number refused)."""
+    P0 = np.array([mesh[v].point for v in mesh.vertices])
+    tris = np.array([[v.nr for v in el.vertices] for el in mesh.Elements(VOL)])
+    area0, ang0 = _quality(P0, tris)
+    sgn = np.sign(area0)
+    val = np.array([phi(*X) for X in P0])
+    edges = {tuple(sorted((t[i], t[(i + 1) % 3]))) for t in tris for i in range(3)}
+    cut = [(a, b) for a, b in edges if val[a] * val[b] < 0]
+    ends = sorted({v for e in cut for v in e})
+    target, dist = {}, {}
+    for v in ends:
+        T = _project(phi, P0[v])
+        g = T - P0[v]
+        n = np.array(_grad_np(phi, T))
+        target[v] = T - inside * n / np.linalg.norm(n)
+        dist[v] = np.linalg.norm(g)
+    choice = {e: min(e, key=dist.get) for e in cut}
+    tried = {e: {choice[e]} for e in cut}
+    refused = 0
+    for _ in range(rounds):
+        moved = set(choice.values())
+        P = P0.copy()
+        for v in moved:
+            P[v] = target[v]
+        area, ang = _quality(P, tris)
+        bad = np.flatnonzero((sgn * area <= 0) | (ang < np.minimum(min_angle, ang0) - 1e-12))
+        if not len(bad):
+            break
+        undo = set()
+        for t in bad:
+            cand = [v for v in tris[t] if v in moved]
+            if cand:
+                undo.add(max(cand, key=lambda v: np.linalg.norm(target[v] - P0[v])))
+        for e in cut:
+            if choice[e] in undo:
+                other = e[0] if choice[e] == e[1] else e[1]
+                if other not in tried[e]:
+                    tried[e].add(other)
+                    choice[e] = other
+                else:
+                    choice[e] = None
+                    refused += 1
+        choice = {e: v for e, v in choice.items() if v is not None}
+        tried = {e: tried[e] for e in choice}
+    pts = mesh.ngmesh.Points()
+    for v in set(choice.values()):
+        pts[PointId(v + 1)] = MeshPoint(Pnt(*target[v], 0))
+    return Mesh(mesh.ngmesh), len(set(choice.values())), refused
+
+
+def _grad_np(phi, X, d=1e-7):
+    return [(phi(X[0] + d, X[1]) - phi(X[0] - d, X[1])) / (2 * d),
+            (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)]
+
+
 def probe(form, mesh, k, phi, D, dt=0.01, nev=6, maxiter=300):
     """Largest log|mu|/dt over the accepted eigenpairs of one step (and the lambda there)."""
     r = es.build(form, mesh, k, dt, phi, D, ".*")
@@ -145,6 +208,11 @@ def snapped(case, mesh, variant):
     """(mesh, phi, D) of a snapping variant "snap:alpha" (from the unpruned D_h) or "psnap:alpha"
     (from the pruned one); other variants as domain() on the unchanged mesh."""
     name, _, c = variant.partition(":")
+    if name in ("closest", "pclosest"):
+        phi = es.EXAMPLES[es.CASES[case]]
+        mesh, n, refused = snap_closest(mesh, phi, float(c) if c else 10.0)
+        print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
+        return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
         return (mesh, *domain(case, mesh, variant))
     phi, D = domain(case, mesh, "pruned" if name == "psnap" else "unpruned")
