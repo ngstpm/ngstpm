@@ -30,8 +30,8 @@ def test_poiseuille_upstream():
     pe = pe - Integrate(pe * up, mesh) / vol
     e = sqrt(Integrate(((w - 2 * (1 - y * y)) ** 2 + ur ** 2 + pe ** 2) * up, mesh))
     assert e < 1e-8
-    tau = ax.wall_shear(mesh, gfu, 0.0, 2.5, [-10.0, 0.0, 10.0])
-    assert max(abs(tau - 1)) < 1e-6
+    _, tau = ax.wall_shear(mesh, gfu, -10.0, 10.0)
+    assert max(abs(tau - 1)) < 1e-8
 
 
 def square(n):

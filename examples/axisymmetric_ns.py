@@ -38,7 +38,7 @@ import argparse
 import numpy as np
 from netgen.geom2d import SplineGeometry
 from ngsolve import *
-from math import cos, pi, sin, sqrt                     # after ngsolve's *, for the float wall
+from math import cos, pi, sqrt                          # after ngsolve's *, for the float wall
 
 Z_IN, Z_OUT = -16.3, 37.6
 NU_PHYS, R_PHYS, RHO = 4e-6, 5e-3, 1060.0
@@ -47,21 +47,18 @@ TU_PEAK = {(0.75, 100): 26.56, (0.75, 200): 35.82, (0.75, 500): 55.35,
 
 
 def wall(Ds, Ls):
-    """r_wall(z) and its derivative (see the module docstring)."""
+    """r_wall(z) (see the module docstring)."""
     delta = 1 - sqrt(1 - Ds)
 
     def r(z):
         return 1 - delta / 2 * (1 + cos(2 * pi * z / Ls)) if abs(z) <= Ls / 2 else 1.0
-
-    def dr(z):
-        return delta * pi / Ls * sin(2 * pi * z / Ls) if abs(z) <= Ls / 2 else 0.0
-    return r, dr
+    return r
 
 
-def tube_mesh(Ds, Ls, h=0.25, hnear=0.05, zone=(-4.0, 12.0), order=2):
+def tube_mesh(Ds, Ls, h=0.25, hnear=0.05, zone=(-4.0, 25.0), order=2):
     """The meridian (z, r) of the stenosed tube, boundaries inlet, outlet, wall, axis; maxh hnear
     on z in zone (three subdomains split by the lines z = zone), h elsewhere; curved to order."""
-    r, _ = wall(Ds, Ls)
+    r = wall(Ds, Ls)
     a, b = zone
     geo = SplineGeometry()
     pts = [geo.AppendPoint(*q) for q in ((Z_IN, 0), (a, 0), (b, 0), (Z_OUT, 0),
@@ -139,19 +136,25 @@ def solve(mesh, k, Res, w_in=None, f=None, maxit=30, log=print):
     return gfu, nu
 
 
-def wall_shear(mesh, gfu, Ds, Ls, zs):
-    """tau_w / tau_Poiseuille at the wall points z in zs (evaluated 1e-7 inside the wall)."""
-    r, dr = wall(Ds, Ls)
+def wall_shear(mesh, gfu, zmin=-5.0, zmax=30.0, nq=5):
+    """(z, tau_w / tau_Poiseuille) at nq points of each wall face with z in [zmin, zmax], sorted in
+    z; t, n the tangent and outward normal of the discrete (curved) wall, t = (n_r, -n_z)."""
     w, ur = gfu.components[0], gfu.components[1]
     G = CF((grad(w), grad(ur)), dims=(2, 2))
-    D = G + G.trans
-    out = []
-    for z in zs:
-        s = dr(z)
-        t, n = np.array([1.0, s]) / sqrt(1 + s * s), np.array([-s, 1.0]) / sqrt(1 + s * s)
-        Dm = np.array(D(mesh(z, r(z) - 1e-7))).reshape(2, 2)
-        out.append(-t @ Dm @ n / 4)
-    return np.array(out)
+    D = BoundaryFromVolumeCF(G + G.trans)
+    nv = specialcf.normal(2)
+    tau = -CF((nv[1], -nv[0])) * (D * nv) / 4
+    pts = []
+    for el in mesh.Elements(BND):
+        if el.mat != "wall":
+            continue
+        tr = mesh.GetTrafo(el)
+        for s in (np.arange(nq) + 0.5) / nq:
+            mip = tr(s)
+            if zmin <= x(mip) <= zmax:
+                pts.append((x(mip), tau(mip)))
+    pts.sort()
+    return np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
 
 
 def axis_pressure(mesh, gfu, zs, Re):
@@ -161,12 +164,11 @@ def axis_pressure(mesh, gfu, zs, Re):
     return np.array([p(mesh(z, 0.0)) for z in zs]) * RHO * U * U
 
 
-def flux(mesh, gfu, z, n=200):
-    """int_0^{r_wall} w r dr at the section z (midpoint rule on n cells); z outside the stenosis."""
+def flux(mesh, gfu, z, rw, n=200):
+    """int_0^{rw} w r dr at the section z, rw = r_wall(z) (midpoint rule on n cells)."""
     w = gfu.components[0]
-    s = (np.arange(n) + 0.5) / n
-    top = 1.0
-    return sum(w(mesh(z, si)) * si for si in s) * top / n
+    s = (np.arange(n) + 0.5) / n * rw
+    return sum(w(mesh(z, si)) * si for si in s) * rw / n
 
 
 def recirculation(zs, tau):
@@ -186,7 +188,6 @@ def run(Ds, Ls, Res, k, h, hnear, log=print):
     log(f"Tu stenosis D_s = {Ds:g}, L_s = {Ls:g}, k = {k}, h = {h:g} (near {hnear:g}): "
         f"{mesh.ne} elements")
     rows = []
-    zs = np.linspace(-5, 15, 2001)
     for i, Re in enumerate(Res):                  # continuation: each Re starts from the previous
         if i == 0:
             gfu, nu = solve(mesh, k, [Re], log=log)
@@ -194,11 +195,11 @@ def run(Ds, Ls, Res, k, h, hnear, log=print):
             nu.Set(2.0 / Re)
             a = form(gfu.space, nu)
             log(f"  Re = {Re:g}: Newton {newton(a, gfu)} iterations")
-        tau = wall_shear(mesh, gfu, Ds, Ls, zs)
+        zs, tau = wall_shear(mesh, gfu)
         ip = int(np.argmax(tau))
         rec = recirculation(zs, tau)
         pa = axis_pressure(mesh, gfu, [-5.0, 0.0, 5.0], Re)
-        fl = [flux(mesh, gfu, z) for z in (-10.0, 0.0, 20.0)]
+        fl = [flux(mesh, gfu, z, wall(Ds, Ls)(z)) for z in (-10.0, 0.0, 20.0)]
         ref = TU_PEAK.get((round(Ds, 2), Re))
         rows.append(dict(Ds=Ds, Ls=Ls, Re=Re, k=k, h=h, hnear=hnear, peak=tau[ip], z_peak=zs[ip],
                          rec=rec, p=pa, flux=fl, ref=ref, z=zs, tau=tau.copy(),
