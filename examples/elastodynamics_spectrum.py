@@ -388,6 +388,8 @@ def run_case(case, form, k, mesh, pruned, s_list=(200.0,), nev=12, out=None, plo
         print(f"{label} s={s:g}: n={C.op.shape[0]} ndof={len(C.ifree)} conv={C.converged} accepted "
               f"{ok.sum()}/{len(lam)} nmv={C.nmv} {time.time() - t0:.1f}s  max Re lam={top:.5g}  "
               f"max log|mu|/dt={rate:.5g}", flush=True)
+        if out:                                    # partial results survive a time limit
+            savemat(out, _matsafe(res), do_compression=True)
         return r
 
     for s in s_list:
