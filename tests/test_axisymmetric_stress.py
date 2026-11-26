@@ -2,7 +2,8 @@
 test_axisymmetric_ns.py (u_r = O(r), traction outlet, Dirichlet elsewhere, axis inert).
 Observed (r-weighted L2, n = 8 -> 16, mu = 0.1): Stokes k = 1, 2, 3: u 2.03, 3.11, 4.17;
 sigma 2.00, 3.07, 4.22; s 2.03, 3.14, 4.22; gamma 1.82, 3.00, 4.28; p 1.99, 3.12, 4.23.
-Oseen (q = r u, S = mu + 1) k = 1, 2, 3: u 2.08, 3.13, 4.15; p 2.16, 3.15, 4.15."""
+Oseen (q = r u, S = mu + 1) k = 1, 2, 3: u 2.08, 3.13, 4.15; p 2.16, 3.15, 4.15.
+Picard k = 1, 2, 3: u 2.11, 3.14, 4.17; p 2.12, 3.11, 4.11; 22 steps."""
 import sys
 from math import log2
 from pathlib import Path
@@ -69,3 +70,17 @@ def test_q_divergence_free():
     e = sqrt(Integrate(InnerProduct(q - y * u, q - y * u), mesh))
     assert d < 1e-10, d
     assert e < 1e-3, e
+
+
+def test_picard():
+    """Navier-Stokes by Picard (q** of r u_h): observed u rates 2.11, 3.14, 4.17 (k = 1, 2, 3,
+    n = 8 -> 16), 22 steps; here k = 1, n = 4 -> 8 (observed 2.74 in u)."""
+    k = 1
+    u, _, _, _, _, f, _, gN = exact()
+    E = []
+    for n in (4, 8):
+        mesh = square(n)
+        gfu, its, _ = ax.picard(mesh, k, MU, f, u, gN, log=lambda *a: None)
+        E.append(errors(mesh, gfu, k)[0])
+    assert log2(E[0] / E[1]) > k + 1 - 0.25, E
+    assert its < 30
