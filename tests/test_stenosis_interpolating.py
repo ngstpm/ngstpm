@@ -67,6 +67,16 @@ def test_stenosis_steady_coarse():
     assert abs(o["x_tau_max"] - 3) < 0.1 and o["x_sep"] is None
 
 
+@pytest.mark.parametrize("variant", si.VARIANTS)
+def test_flux_conserved(variant):
+    """R = 0.1, k = 1, h = 0.2, W = 1: the flux through x = 1, 3, 5 is W/3 to 5e-3 in both
+    variants (the plain wall carries zero data, not the inflow profile)."""
+    ch = si.Channel(0.2, 1, R=0.1, variant=variant)
+    sol, p_h, S, us, n, inc = ch.steady(1.0)
+    assert inc < si.TOL
+    assert np.allclose(si.section_flux(ch, sol[1]), 1 / 3, rtol=5e-3)    # observed 0.3340-0.3342
+
+
 def test_march_from_rest():
     """Three bdf2 steps of the pulsatile drive from rest on a coarse mesh: each Picard loop
     converges and the flux follows w0(t)/3."""

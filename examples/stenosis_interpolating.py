@@ -145,7 +145,8 @@ class Channel:
             DW.Set(self.mesh[self.mesh[e.edges[0]].elements[0]].nr)
         self.dB = boundary_ds(self.mesh, DW, facets=self.mesh.Boundaries("wall"), bonus_intorder=max(6, 2 * order))
         self.W = Parameter(0.0)                       # the inflow centreline velocity w0(t)
-        self.g = CF((self.W * (1 - (y / H0) ** 2), 0))
+        inlet = IfPos(1e-9 - x, 1.0, 0.0)             # the profile on x = 0 only (zero on the plain wall)
+        self.g = CF((self.W * (1 - (y / H0) ** 2) * inlet, 0))
         self.skip = GridFunction(FacetFESpace(self.mesh, order=0))
         self.skip.Set(1, definedon=self.mesh.Boundaries(".*"))   # no convective flux on the boundary
         self.factor = superlu.inverse
