@@ -14,7 +14,9 @@ import numpy as np
 from ngsolve import BitArray
 
 import elastodynamics_spectrum as es
-from elasticity_tpm import EXAMPLES, prune, _teeth, _keep_largest_component, _remove
+from elasticity_tpm import EXAMPLES, prune, _project, _teeth, _keep_largest_component, _remove
+from netgen.meshing import MeshPoint, Pnt, PointId
+from ngsolve import Mesh, VOL
 from ngstpm import boundary_facets, transfer_paths
 
 
@@ -62,6 +64,51 @@ def prune_offset(mesh, phi, D, cmax, angle=45):
             return D
 
 
+def _quality(P, tris):
+    """Signed areas and minimum angles (deg) of the triangles tris (vertex index triples) of P."""
+    a, b, c = P[tris[:, 0]], P[tris[:, 1]], P[tris[:, 2]]
+    u, v = b - a, c - a
+    area = 0.5 * (u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])
+    ang = []
+    for p, q, r in ((a, b, c), (b, c, a), (c, a, b)):
+        x, y = q - p, r - p
+        ang.append(np.degrees(np.arccos(np.clip((x * y).sum(1) / np.linalg.norm(x, axis=1) / np.linalg.norm(y, axis=1), -1, 1))))
+    return area, np.min(ang, axis=0)
+
+
+def snap(mesh, phi, D, alpha=1.0, min_angle=10.0, inside=1e-6, halvings=8):
+    """Move every vertex of Gamma_h the fraction alpha of the way to its projection onto Gamma
+    (Newton along grad phi), stopping short by the relative amount inside so that it stays in
+    Omega (D_h is unchanged). A vertex whose move would invert an element of the background
+    mesh or bring its minimum angle below min(min_angle, the angle before) has its alpha halved,
+    up to halvings times (then it stays). The mesh is modified in place; returns (the new
+    Mesh, the realised fraction per moved vertex)."""
+    gamma = boundary_facets(mesh, D)[0]
+    verts = sorted({v.nr for e in mesh.facets if gamma[e.nr] for v in e.vertices})
+    P0 = np.array([mesh[v].point for v in mesh.vertices])
+    tris = np.array([[v.nr for v in el.vertices] for el in mesh.Elements(VOL)])
+    area0, ang0 = _quality(P0, tris)
+    sgn = np.sign(area0)
+    target = {v: _project(phi, P0[v]) for v in verts}
+    frac = {v: alpha * (1 - inside) for v in verts}
+    star = {v: np.flatnonzero((tris == v).any(1)) for v in verts}
+    for _ in range(halvings + 1):
+        P = P0.copy()
+        for v in verts:
+            P[v] = P0[v] + frac[v] * (target[v] - P0[v])
+        area, ang = _quality(P, tris)
+        bad = (sgn * area <= 0) | (ang < np.minimum(min_angle, ang0) - 1e-12)
+        culprits = [v for v in verts if frac[v] > 0 and bad[star[v]].any()]
+        if not culprits:
+            break
+        for v in culprits:
+            frac[v] = frac[v] / 2 if _ < halvings else 0.0
+    pts = mesh.ngmesh.Points()
+    for v in verts:
+        pts[PointId(v + 1)] = MeshPoint(Pnt(P[v][0], P[v][1], 0))
+    return Mesh(mesh.ngmesh), np.array([frac[v] for v in verts])
+
+
 def probe(form, mesh, k, phi, D, dt=0.01, nev=6, maxiter=300):
     """Largest log|mu|/dt over the accepted eigenpairs of one step (and the lambda there)."""
     r = es.build(form, mesh, k, dt, phi, D, ".*")
@@ -88,21 +135,35 @@ def domain(case, mesh, variant):
         return phi, D
     if variant == "pruned":
         return phi, prune(mesh, phi, D)
-    return phi, prune_offset(mesh, phi, D, float(variant.split(":")[1]))
+    name, c = variant.split(":")
+    if name == "offset":
+        return phi, prune_offset(mesh, phi, D, float(c))
+    raise ValueError(variant)
+
+
+def snapped(case, mesh, variant):
+    """(mesh, phi, D) of a snapping variant "snap:alpha" (from the unpruned D_h) or "psnap:alpha"
+    (from the pruned one); other variants as domain() on the unchanged mesh."""
+    name, _, c = variant.partition(":")
+    if name not in ("snap", "psnap"):
+        return (mesh, *domain(case, mesh, variant))
+    phi, D = domain(case, mesh, "pruned" if name == "psnap" else "unpruned")
+    mesh, frac = snap(mesh, phi, D, float(c))
+    print(f"snap: {len(frac)} vertices, fraction min/median {frac.min():.3f}/{np.median(frac):.3f}, "
+          f"{(frac < float(c) * 0.99).sum()} reduced", flush=True)
+    return mesh, phi, D
 
 
 if __name__ == "__main__":
     import argparse
     import time
-    from ngsolve import Mesh
     from scipy.io import savemat
     ap = argparse.ArgumentParser()
     ap.add_argument("--case"), ap.add_argument("--mesh"), ap.add_argument("--form")
     ap.add_argument("--k", type=int), ap.add_argument("--variant"), ap.add_argument("--out")
     ap.add_argument("--dt", type=float, default=0.01)
     a = ap.parse_args()
-    mesh = Mesh(a.mesh)
-    phi, D = domain(a.case, mesh, a.variant)
+    mesh, phi, D = snapped(a.case, Mesh(a.mesh), a.variant)
     off = offsets(mesh, phi, D)
     t0 = time.time()
     rate, lam = probe(a.form, mesh, a.k, phi, D, a.dt)
