@@ -31,6 +31,16 @@ downstream of the throat); the flux int w r dr (1/2 exactly) at a few sections.
 Reference values (Tu, text p. 1145-1146, L_s = 2.5): peak normalised tau_w 26.56, 35.82, 55.35
 for D_s = 75 % at Re = 100, 200, 500; 3.71, 12.30, 55.35 for D_s = 25, 50, 75 % at Re = 500.
 
+Observed (Taylor-Hood, Re = 500): the four readings of D_s (area / diameter reduction) and L_s
+(full / half length), k = 2, hnear = 0.05: peak 3.59, 11.20, 43.19 (D_s = 25, 50, 75 %) for
+area / full; 2.84, 7.86, 29.38 for area / half; 8.41, 43.19, > 200 for diameter / full; 6.04,
+29.38, > 150 for diameter / half. Only area / full (the default) is near Tu. Refined (COSMOS
+4414266-72): D_s = 75 %, Re = 100, 200, 500: 22.49, 29.65, 43.19 (k = 2, hnear 0.05), 22.61,
+30.06, 44.91 (k = 2, 0.025), 22.88, 30.51, 46.21 (k = 3, 0.025); D_s = 25, 50 %, k = 2, 0.025:
+3.59, 11.32. Tu is 3, 9 and 17-20 % higher at D_s = 25, 50, 75 %, by a ratio that does not
+depend on Re and does not close with refinement; the cause is not identified (Tu's own mesh has
+828 biquadratic elements; the cosine shape is assumed, see above).
+
     python axisymmetric_ns.py [--Ds 0.75 --Ls 2.5 --Re 100 200 500 --k 2 --h 0.25 --hnear 0.05]
 """
 import argparse
@@ -46,12 +56,18 @@ TU_PEAK = {(0.75, 100): 26.56, (0.75, 200): 35.82, (0.75, 500): 55.35,
            (0.25, 500): 3.71, (0.50, 500): 12.30}
 
 
+SHAPE = dict(Ds="area", Ls="full")     # the reading of Tu's D_s and L_s (--Ds-kind, --Ls-kind)
+
+
 def wall(Ds, Ls):
-    """r_wall(z) (see the module docstring)."""
-    delta = 1 - sqrt(1 - Ds)
+    """r_wall(z) (see the module docstring). SHAPE["Ds"] = "diameter": delta = D_s (the throat
+    radius 1 - D_s) instead of the area reduction; SHAPE["Ls"] = "half": L_s the half-length
+    (the stenosis spans |z| <= L_s) instead of the full length."""
+    delta = 1 - sqrt(1 - Ds) if SHAPE["Ds"] == "area" else Ds
+    L = Ls if SHAPE["Ls"] == "full" else 2 * Ls
 
     def r(z):
-        return 1 - delta / 2 * (1 + cos(2 * pi * z / Ls)) if abs(z) <= Ls / 2 else 1.0
+        return 1 - delta / 2 * (1 + cos(2 * pi * z / L)) if abs(z) <= L / 2 else 1.0
     return r
 
 
@@ -216,12 +232,15 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--Ds", type=float, default=0.75)
     ap.add_argument("--Ls", type=float, default=2.5)
+    ap.add_argument("--Ds-kind", choices=("area", "diameter"), default="area")
+    ap.add_argument("--Ls-kind", choices=("full", "half"), default="full")
     ap.add_argument("--Re", type=float, nargs="+", default=[100, 200, 500])
     ap.add_argument("--k", type=int, default=2)
     ap.add_argument("--h", type=float, default=0.25)
     ap.add_argument("--hnear", type=float, default=0.05)
     ap.add_argument("--out", help="a .mat file with the profiles and the solution vectors")
     a = ap.parse_args()
+    SHAPE.update(Ds=a.Ds_kind, Ls=a.Ls_kind)
     mesh, gfu, rows = run(a.Ds, a.Ls, sorted(a.Re), a.k, a.h, a.hnear)
     if a.out:
         from scipy.io import savemat
