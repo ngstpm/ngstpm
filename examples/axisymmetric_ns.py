@@ -37,9 +37,16 @@ area / full; 2.84, 7.86, 29.38 for area / half; 8.41, 43.19, > 200 for diameter 
 29.38, > 150 for diameter / half. Only area / full (the default) is near Tu. Refined (COSMOS
 4414266-72): D_s = 75 %, Re = 100, 200, 500: 22.49, 29.65, 43.19 (k = 2, hnear 0.05), 22.61,
 30.06, 44.91 (k = 2, 0.025), 22.88, 30.51, 46.21 (k = 3, 0.025); D_s = 25, 50 %, k = 2, 0.025:
-3.59, 11.32. Tu is 3, 9 and 17-20 % higher at D_s = 25, 50, 75 %, by a ratio that does not
-depend on Re and does not close with refinement; the cause is not identified (Tu's own mesh has
-828 biquadratic elements; the cosine shape is assumed, see above).
+3.59, 11.32; k = 2, hnear 0.0125: 22.99, 30.56, 45.98 (converged to 0.5 %). Tu is 3, 9 and
+17-20 % higher at D_s = 25, 50, 75 %, by a ratio that does not depend on Re and does not close
+with refinement. Investigated (2026-11-27): the wall digitised from Tu Fig. 2(a) is this cosine
+to 0.02 R (best fit L 2.50-2.55, r_min 0.475-0.495); the peak is sensitive to the throat, ~7 % per
+0.01 of r_min (r_min = 0.47 would match Tu's peaks), but Tu's axis pressure (Fig. 2(b), Re = 100,
+200, 500: p(-5) ~ 20, 53, 248 Pa; p(5) ~ 5, 0, -98) is matched by r_min = 0.50 (22.1, 56.6, 250.0;
+6.0, -1.5, -99.6) and not by 0.47 (25.9, 69.8, 334.4; 4.8, -7.8, -128.6); the reattachment points
+of Fig. 2(a) (~5.8, ~10.2 at Re = 100, 200) match too. So the flow field agrees with Tu and only
+the peak tau_w differs; likely Tu's peak (828 biquadratic elements, wall gradient by L2
+projection, their Appendix) is not mesh-converged. Not verifiable without Tu's mesh.
 
     python axisymmetric_ns.py [--Ds 0.75 --Ls 2.5 --Re 100 200 500 --k 2 --h 0.25 --hnear 0.05]
 """
