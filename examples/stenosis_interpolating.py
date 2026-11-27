@@ -38,7 +38,9 @@ Observed (steady, global S, against stenosis_ns.py --family fitted on the same h
     tpm 1.1e-3, plain 9.6e-4. Recirculation at R = 0.20, h = 0.05: fitted [3.2723, 5.4387], tpm
     [3.2687, 5.4406] (0.11 %, 0.035 %), plain [3.2696, 5.4362]. At R = 0.20 the fitted peak itself
     moves 2.8 % from h = 0.05 to 0.025 (32.725 -> 33.663; tpm at h = 0.05 is 1.2 % from it): the
-    peak is not resolved there; R = 0.20, h = 0.025 for tpm/plain was not run (> 10 min locally).
+    peak is not resolved there. R = 0.20, h = 0.025, k = 2, tpm against fitted at the same h (883 s,
+    3.6 GB): peak 33.702 vs 33.663 (1.2e-3), recirculation [3.2659, 5.4406] vs [3.2661, 5.4405]
+    (zone length 7.8e-5, 5.1e-5), DP 184.639 vs 184.624 (8.2e-5): the gate passes at R = 0.20 too.
     The plain error is the O(h^2) gap and does not fall with k; the transfer removes it.
     Pulsatile, R = 0.10, h = 0.1, dt = 2e-3, 50 steps (t <= 0.1; Picard 4 per step, 5 min): peak
     tau_w tpm / fitted 2-3 % apart at t = 0.02-0.1 (5.932 / 5.766 at 0.1), DP 0.03-0.1 %.
