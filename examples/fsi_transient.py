@@ -65,6 +65,7 @@ from ngsolve import *
 
 import elasticity as el
 import fsi_interface as fi
+import oseen_stress as oseen
 import stokes_stress as st
 from component_bc import (DIRICHLET, INF, NONE, PHI, TABLE_F, TABLE_S, free_components, set_dirichlet,
                           traction_rows, two_layer_mesh)
@@ -92,12 +93,23 @@ class FSITransient:
     facets = (Gamma_h^F, Gamma_h^S): boundary Regions or facet BitArrays, for D_F, D_S not
     sharing a face (a gap); default the faces between D_F and D_S (transfer_paths); kind: the
     path kind of transfer_paths ("vertical" = MATLAB's SmoothCurveHorizontal). With full, the
-    traction row extrapolates the whole stress sigma_P + curl(w), as the preprint and MATLAB."""
+    traction row extrapolates the whole stress sigma_P + curl(w), as the preprint and MATLAB.
+
+    convection: a Navier-Stokes fluid, semi-implicit as MATLAB's hemodynamics engine
+    (hemodynamics.m:530-535, convection = true): the Oseen rows of oseen_stress.convection with
+    rho_F beta (rho_c = density, get_matrices.m:80-81), beta = u_F^n, the P_k fluid velocity of
+    the previous step (zero at step 1: Stokes), so the left-hand side is assembled and factorised
+    at every step. The convective flux -<(beta . n) uhat, mu> is dropped on every mesh boundary
+    face (do-nothing on the traction components; MATLAB natural_faces, get_matrices.m:84-91) and
+    on Gamma_h^F (the traction row replaces the flux row; MATLAB: Cauchy traction on Sigma). The
+    stabilisation stays tau[0] mu_F as given (MATLAB convective_stabilization = false: the caller
+    sets tau_F >= 1 + rho_F max|u|/(2 mu_F), hemodynamics.m:178-183); tau[0] may be a CF, e.g.
+    a facet indicator for a different tau on Gamma_h^F (MATLAB fluid_tau_interface)."""
 
     def __init__(self, mesh, order, phi, DF, DS, mat, fF, fS, g, gS, bcF, bcS, dt, tau=(1.0, 1.0),
-                 full=True, solver="umfpack", facets=(None, None), kind=None):
+                 full=True, solver="umfpack", facets=(None, None), kind=None, convection=False):
         self.mesh, self.order, self.DF, self.DS, self.mat, self.dt = mesh, order, DF, DS, mat, dt
-        self.solver, self.bc = solver, (bcF, bcS)
+        self.solver, self.bc, self.convection = solver, (bcF, bcS), convection
         muF, rhoF, lamS, muS, rhoS, b0 = (mat[k] for k in ("mu_F", "rho_F", "lam_S", "mu_S", "rho_S", "b0"))
         self.alpha = alpha = GAMMA / (BETA * dt)
         self.c_v = dt * (1 - BETA / GAMMA)
@@ -122,6 +134,14 @@ class FSITransient:
         dVF, dVS = dx(definedonelements=DF), dx(definedonelements=DS)
         lhs += rhoF / (self.theta * dt) * uF * test[3] * dVF
         lhs += (rhoS / (BETA * dt ** 2) + b0) * eta * test[11] * dVS
+        if convection:        # beta = u_F^n (class docstring), no convective flux on BND and Gamma_h^F
+            self.beta = GridFunction(fes.components[3])
+            skip = GridFunction(FacetFESpace(mesh, order=0))
+            skip.Set(1, definedon=mesh.Boundaries(".*"))
+            for f in mesh.facets:
+                if pF.facets[f.nr]:
+                    skip.vec[skip.space.GetDofNrs(f)[0]] = 1
+            oseen.convection(lhs, trial[:8], test[:8], rhoF * self.beta, skip, DF)
 
         # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
         xbar, nubar = pF.target, pF.target_normal
@@ -202,7 +222,10 @@ class FSITransient:
 
     def step(self, theta):
         """One step to t^{n+1} with the fluid theta (refactorises if theta changes)."""
-        if theta != self._theta:
+        if self.convection:                  # beta = u_F^n: a new matrix every step
+            self.beta.vec.FV().NumPy()[:] = self.U.FV().NumPy()[np.array(list(self.fes.Range(3)), dtype=int)]
+            self.factor(theta)
+        elif theta != self._theta:
             self.factor(theta)
         t.Set(self.time + self.dt)
         b = self.rhs()
@@ -340,7 +363,7 @@ def material(muF=0.4, rhoF=1.0, E=1.0, nu=0.25, rhoS=1.0, b0=0.0):
 
 
 def run(mesh, DF, DS, order, uF, pF, eta, mat, dt, tables=(TABLE_F, TABLE_S), start="euler", solver="umfpack",
-        monitor=None, nsteps=None, T=None, tau=(1.0, 1.0)):
+        monitor=None, nsteps=None, T=None, tau=(1.0, 1.0), convection=False):
     """Set up the problem on the two-layer mesh, start from the projected exact state and march
     nsteps (or T/dt) steps; returns the FSITransient object (its errors() at the final time)."""
     d = manufactured(uF, pF, eta, mat)
@@ -348,7 +371,7 @@ def run(mesh, DF, DS, order, uF, pF, eta, mat, dt, tables=(TABLE_F, TABLE_S), st
     bcF = (tables[0], uF, d["exF"][0] * n)
     bcS = (tables[1], eta, d["sS"][0] * n)
     run_ = FSITransient(mesh, order, PHI, DF, DS, mat, d["exF"][2], d["sS"][2], d["g"], d["gS"], bcF, bcS, dt,
-                        tau=tau, solver=solver)
+                        tau=tau, solver=solver, convection=convection)
     run_.exact = d["exact"]
     run_.initial_state(d["exS"], d["uF_t"], start=start)
     run_.march(nsteps if nsteps is not None else round(T / dt), start=start, monitor=monitor)

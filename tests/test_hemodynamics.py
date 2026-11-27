@@ -186,3 +186,31 @@ def test_fluid_gap_smoke():
         assert run.ell_S == 0.0
         peaks.append([snaps[5][name][1].max() for name in hm.PROFILES])
     assert peaks[1] == pytest.approx(peaks[0], rel=0.05)
+
+
+# ---- Navier-Stokes fluid on the flat channel: smoke ------------------------------------------
+
+# Observed (h = 0.3, k = 1, 10 steps of 1e-4, tau_F = 1 + 60/(2 mu_F)): ||U|| 6.4984e4 (Stokes),
+# 6.5008e4 (Navier-Stokes); the profiles differ by 1.6e-3 (flow), 1.5e-3 (pressure), 1.2e-3 (d_y).
+def test_convection_smoke():
+    """MATLAB's Navier-Stokes lane (hemodynamics.m convection = true, fluid_tau = 1 + 60/(2 mu_F)):
+    10 steps of the pressure pulse, finite and close to Stokes at the same tau (the convection is
+    small at 1 ms), identical at step 1 (beta = u_F^0 = 0)."""
+    tauF = 1 + 60 / (2 * hm.MU_F)
+    out = {}
+    for conv in (False, True):
+        mesh, DF, DS = hm.channel_mesh(0.3)
+        bcF, bcS = hm.boundary_data(mesh)
+        zero = CF((0, 0))
+        r = ft.FSITransient(mesh, 1, hm.PHI, DF, DS, hm.MATERIAL, zero, zero, lambda X, Y: CF((X - X, Y - Y)), None,
+                            bcF, bcS, 1e-4, tau=(tauF, 1.0 / hm.MATERIAL["mu_S"]), convection=conv)
+        r.ell_S = 0.0
+        norms = []
+        r.march(10, monitor=lambda r: norms.append(np.linalg.norm(r.U.FV().NumPy())))
+        out[conv] = norms, hm.profiles(r)
+    (nS, PS), (nN, PN) = out[False], out[True]
+    assert np.all(np.isfinite(nN)) and nN[0] == nS[0]
+    assert abs(nN[-1] / nS[-1] - 1) < 1e-2
+    for name in hm.PROFILES:
+        d = np.abs(PN[name][1] - PS[name][1]).max() / np.abs(PS[name][1]).max()
+        assert 1e-5 < d < 1e-2

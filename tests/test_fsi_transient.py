@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from ngsolve import GridFunction, InnerProduct, Integrate, ds, dx, sin, sqrt, x, y
+from ngsolve import CF, GridFunction, InnerProduct, Integrate, ds, dx, sin, sqrt, x, y
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
 import fsi_transient as ft  # noqa: E402
@@ -162,3 +162,21 @@ def test_meddahi_field_is_divergence_free():
     ft.t.Set(0.7)
     div = u[0].Diff(x) + u[1].Diff(y)
     assert sqrt(Integrate(div * div * dx(definedonelements=DF, bonus_intorder=6), mesh)) < 1e-12
+
+
+# ---- Navier-Stokes fluid (convection=True) -----------------------------------------------------
+
+# Observed (k = 2, maxh 0.3, dt 0.1, 4 steps, Euler start): worst column 3.5e-13 (flag off: 3.5e-13);
+# without the do-nothing (no skip faces) 3.3. The interface of two_layer_mesh is a BND region, so
+# the Gamma_h^F branch of skip (unfitted faces) is not exercised here.
+def test_convection_exact_uniform_flow():
+    """convection=True with u_F = (1, -1/2)(1 + t) (uniform in space, so (u . grad) u = 0 and the
+    discrete u_F^n = beta is the exact constant): the B1 exactness survives the convective rows,
+    whatever beta . n on the traction faces (do-nothing) and on Gamma_h^F (no convective flux);
+    the matrix is refactorised every step."""
+    data = dict(uF=ft.times((CF(1.0), CF(-0.5)), 1 + ft.t), pF=(x - 0.5 + 2 * y) * (1 - 2 * ft.t),
+                eta=ft.times(ft.POLY_U[2], 1 + ft.t + ft.t * ft.t / 2))
+    worst = []
+    r = march(2, data, b0=1.5, convection=True, monitor=lambda r: worst.append(max(r.errors(r.exact))))
+    assert max(worst) < 1e-9
+    assert r.factorizations == 4
