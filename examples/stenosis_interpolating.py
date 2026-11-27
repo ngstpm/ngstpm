@@ -25,6 +25,25 @@ restricted to the elements at the wall, as elasticity_tpm.gamma_ds). Cost per as
 h = 0.05 (2906 elements, 175 wall faces): the P_k transfer row 0.4 s, the whole stress 25 s
 (the bubble curls extrapolated along the paths), the rest of the forms 6 s.
 
+Observed (steady, global S, against stenosis_ns.py --family fitted on the same h; local runs of
+2026-11-27, stenosis_ns.compare; no recirculation at R = 0.10 in any family):
+    R     drive  h      k   peak tau_w: fitted   tpm (rel)          plain (rel)
+    0.10  max    0.05   2   12.837    12.864 (0.21 %)   12.934 (0.76 %)
+    0.10  max    0.025  2   12.927    12.932 (0.044 %)  12.977 (0.39 %)
+    0.10  max    0.05   3   12.947    12.947 (6e-4 %)   13.060 (0.88 %)
+    0.10  mean   0.05   2   3.5127    3.5146 (0.05 %)   3.5357 (0.66 %)
+    0.20  max    0.05   2   32.725    33.250 (1.6 %)    33.660 (2.9 %)
+    DP = p(1,0) - p(5,0): R = 0.10, max: fitted 53.712 / 53.712 / 53.712 (h = 0.05, 0.025; k = 3),
+    tpm rel 2.8e-5 / 1.5e-5 / 1.5e-5, plain 4.6e-4 / 1.1e-4 / 4.8e-4; R = 0.20: fitted 184.43,
+    tpm 1.1e-3, plain 9.6e-4. Recirculation at R = 0.20, h = 0.05: fitted [3.2723, 5.4387], tpm
+    [3.2687, 5.4406] (0.11 %, 0.035 %), plain [3.2696, 5.4362]. At R = 0.20 the fitted peak itself
+    moves 2.8 % from h = 0.05 to 0.025 (32.725 -> 33.663; tpm at h = 0.05 is 1.2 % from it): the
+    peak is not resolved there; R = 0.20, h = 0.025 for tpm/plain was not run (> 10 min locally).
+    The plain error is the O(h^2) gap and does not fall with k; the transfer removes it.
+    Pulsatile, R = 0.10, h = 0.1, dt = 2e-3, 50 steps (t <= 0.1; Picard 4 per step, 5 min): peak
+    tau_w tpm / fitted 2-3 % apart at t = 0.02-0.1 (5.932 / 5.766 at 0.1), DP 0.03-0.1 %.
+Cost (k = 2, max drive, R = 0.10): h = 0.05 2 min, 0.9 GB; h = 0.025 9 min, 3.6 GB (15 Picard solves).
+
 Differences from MATLAB: those of stenosis_ns.py (stabilisation, BDF2, outlet uhat_y = 0,
 Fourier waveform); the transfer of the P_k part by default (MATLAB: the whole stress); Netgen
 meshes of the polygon (MATLAB: mesh2d meshes of blood_vessel, whose wall is likewise a polyline
