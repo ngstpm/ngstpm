@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.io import savemat
-from ngsolve import CF, GridFunction, Mesh, SetNumThreads, TaskManager
+from ngsolve import CF, VOL, GridFunction, SetNumThreads, TaskManager
 
 import elastodynamics as ed
 import elastodynamics_geometry as eg
@@ -32,7 +32,7 @@ p.add_argument("--mode", choices=("growth", "smooth"), required=True)
 p.add_argument("--case", choices=CASES, default="kidney")
 p.add_argument("--form", choices=FORMS, required=True)
 p.add_argument("--variant", required=True)
-p.add_argument("--mesh", required=True, help="stored background mesh (.vol.gz)")
+p.add_argument("--mesh", required=True, help="stored background mesh (.vol.gz) or structured:h")
 p.add_argument("--k", type=int, required=True)
 p.add_argument("--h", type=float, required=True)
 p.add_argument("--T", type=float, default=None, help="growth 1, smooth 10")
@@ -43,7 +43,7 @@ a = p.parse_args()
 SetNumThreads(a.threads)
 
 name = CASES[a.case]
-mesh, phi, D = eg.snapped(a.case, Mesh(a.mesh), a.variant)
+mesh, phi, D = eg.snapped(a.case, eg.load_mesh(a.mesh), a.variant)
 off = eg.offsets(mesh, phi, D)
 kw = dict(phi=phi, D=D, dirichlet=".*")
 cls, runner, columns = FORMS[a.form]
@@ -106,6 +106,9 @@ with TaskManager():
 
 params.update(T=T, dt=dt, status=status, seconds=clock.time() - t0)
 dofs = np.array(r.U.FV().NumPy()) if r is not None else np.zeros(0)
-savemat(a.out, dict(params=params, times=np.array(times), dofs=dofs, **out))
-mesh.ngmesh.Save(str(Path(a.out).with_suffix("")) + "_mesh.vol.gz")
+points = np.array([mesh[v].point for v in mesh.vertices])
+tris = np.array([[v.nr for v in el.vertices] for el in mesh.Elements(VOL)])
+savemat(a.out, dict(params=params, times=np.array(times), dofs=dofs, points=points, tris=tris, **out))
+if not a.mesh.startswith("structured:"):  # saving a structured mesh crashes netgen
+    mesh.ngmesh.Save(str(Path(a.out).with_suffix("")) + "_mesh.vol.gz")
 print(f"  saved {a.out} ({params['seconds']:.1f} s)", flush=True)

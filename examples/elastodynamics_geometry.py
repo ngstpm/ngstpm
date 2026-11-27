@@ -272,6 +272,16 @@ def probe(form, mesh, k, phi, D, dt=0.01, nev=6, maxiter=300):
     return float(rates.max()), complex(lam[j])
 
 
+def load_mesh(spec, L=1.3):
+    """A background mesh: "structured:h" is the structured grid of (-L, L)^2 with 2L/h cells per
+    side, every diagonal "/" (built here: saving it crashes netgen); otherwise a .vol(.gz) file."""
+    if spec.startswith("structured:"):
+        from ngsolve.meshes import MakeStructured2DMesh
+        N = round(2 * L / float(spec.split(":")[1]))
+        return MakeStructured2DMesh(quads=False, nx=N, ny=N, mapping=lambda x, y: (2 * L * x - L, 2 * L * y - L))
+    return Mesh(spec)
+
+
 def domain(case, mesh, variant):
     """phi and D_h of a variant: "unpruned", "pruned" (elasticity_tpm.prune) or "offset:c"
     (prune_offset with cmax = c)."""
@@ -318,7 +328,7 @@ if __name__ == "__main__":
     ap.add_argument("--k", type=int), ap.add_argument("--variant"), ap.add_argument("--out")
     ap.add_argument("--dt", type=float, default=0.01)
     a = ap.parse_args()
-    mesh, phi, D = snapped(a.case, Mesh(a.mesh), a.variant)
+    mesh, phi, D = snapped(a.case, load_mesh(a.mesh), a.variant)
     off = offsets(mesh, phi, D)
     t0 = time.time()
     rate, lam = probe(a.form, mesh, a.k, phi, D, a.dt)
