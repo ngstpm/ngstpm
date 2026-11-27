@@ -177,7 +177,9 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     the minimum angle of the elements of D_h in their star (no element may invert); the sign of phi at the vertex is kept, so D_h, Gamma_h and
     the snapped vertices are unchanged. The snapped vertices themselves slide along Gamma: their
     candidate is the projection onto Gamma (then inside into Omega) of the step towards the
-    centroid, so that two snapped vertices bunched together spread out. Besides the centroid
+    centroid, so that two snapped vertices bunched together spread out; a slide may not push a
+    face of Gamma_h further outside Omega than after the snap (on concave parts of Gamma a longer
+    chord bulges out, and a bulging face drove a growing mode on the structured kidney). Besides the centroid
     steps, a pattern search is tried: the fractions `pattern` of the mean neighbour distance
     along the tangent of Gamma (snapped vertices) or in 8 directions (the others). Gauss-Seidel sweeps
     until no vertex moves. The mesh is modified in place; returns (the new Mesh, number of
@@ -206,12 +208,25 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
         return T - inside * n / np.linalg.norm(n)
 
     inD = np.array([phi(*X) < 0 for X in P])[tris].all(1)  # unchanged: the signs are kept
+    count = {}
+    for t in tris[inD]:
+        for i in range(3):
+            e = tuple(sorted((t[i], t[(i + 1) % 3])))
+            count[e] = count.get(e, 0) + 1
+    faces = {v: [e for e in count if count[e] == 1 and v in e] for v in snapped}  # Gamma_h
+
+    def bulge(Q, e):  # how far the face e of Gamma_h lies outside Omega (max phi > 0)
+        return max(0.0, max(phi(*(Q[e[0]] + s * (Q[e[1]] - Q[e[0]]))) for s in np.linspace(0, 1, 9)))
+
+    cap = {e: bulge(P, e) for e in count if count[e] == 1}
 
     def worst(v, X):
         Q = P.copy()
         Q[v] = X
         area, ang = _quality(Q, tris[star[v]])
         if not (sgn[star[v]] * area > 0).all():
+            return -1.0
+        if v in snapped and any(bulge(Q, e) > cap[e] + 1e-12 for e in faces[v]):
             return -1.0
         ang = ang[inD[star[v]]]
         return ang.min() if len(ang) else 90.0
