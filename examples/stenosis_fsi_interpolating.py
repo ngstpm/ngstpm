@@ -103,13 +103,16 @@ def profiles(run):
     return dict(sc.profiles(run), wss=(X, tau))
 
 
-def march(h, order, dt, nsteps, R, every, log=print, full=False):
+def march(h, order, dt, nsteps, R, every, log=print, full=False, checkpoint=None):
+    """checkpoint(run, norms, snaps, status): called after each snapshot (writes the partial
+    result, so a run stopped by its wall-time limit keeps what it reached)."""
     t0 = clock.time()
     run = setup(h, order, dt, R, full=full)
     log(f"interpolating FSI: h = {h}, k = {order}, R = {R}, dt = {dt}, {nsteps} steps; fluid {run.DF.NumSet()}, "
         f"wall {run.DS.NumSet()} elements, {len(run.polyline)} interface points; ndof {run.fes.ndof}; tau_F "
         f"{TAU_F:.4g}; setup {clock.time() - t0:.1f} s, RSS {rss_mb():.0f} MB", flush=True)
-    norms, snaps = [], {}
+    norms, snaps, states = [], {}, {}
+    run.states = states                                  # saved by save(), checkpoints included
 
     def monitor(r):
         norms.append(float(np.linalg.norm(r.U.FV().NumPy())))
@@ -117,10 +120,13 @@ def march(h, order, dt, nsteps, R, every, log=print, full=False):
             raise FloatingPointError(f"step {r.steps}: the state is not finite")
         if r.steps % every == 0:
             P = snaps[r.steps] = profiles(r)
+            states[r.steps] = r.U.FV().NumPy().copy()
             log(f"  step {r.steps:5d} t = {1e3 * r.time:7.2f} ms: ||U|| {norms[-1]:.4e}, max flow "
                 f"{P['flow'][1].max():.5g}, max p {P['pressure'][1].max():.5g}, max |wall d_y| "
                 f"{abs(P['wall'][1]).max():.4g}, peak tau_w {P['wss'][1].max():.5g}; {clock.time() - t0:.0f} s, "
                 f"RSS {rss_mb():.0f} MB", flush=True)
+            if checkpoint is not None:
+                checkpoint(r, norms, snaps, f"running (step {r.steps})")
         elif r.steps % 10 == 0:
             log(f"  step {r.steps:5d}: ||U|| {norms[-1]:.4e}", flush=True)
 
@@ -141,6 +147,8 @@ def save(path, run, norms, snaps, status, params):
     for n, P in snaps.items():
         for name, v in P.items():
             data[f"{name}_{n}"] = np.vstack(v)
+    for n, U in getattr(run, "states", {}).items():           # full double-precision states
+        data[f"U_{n}"] = U
     np.savez(path, **data)
     run.mesh.ngmesh.Save(path[:-4] + "_mesh.vol.gz")
 
@@ -157,7 +165,10 @@ if __name__ == "__main__":
     p.add_argument("--transfer", choices=("pk", "full"), default="pk")
     p.add_argument("--out", help="PATH.npz")
     a = p.parse_args()
-    run, norms, snaps, status = march(a.h, a.k, a.dt, a.steps, a.R, a.every, full=a.transfer == "full")
+    params = dict(driver="stenosis_fsi_interpolating", h=a.h, k=a.k, R=a.R, dt=a.dt, steps=a.steps,
+                  transfer=a.transfer, tau_F=TAU_F)
+    ckpt = None if not a.out else lambda r, n, s, st: save(a.out, r, n, s, st, params)
+    run, norms, snaps, status = march(a.h, a.k, a.dt, a.steps, a.R, a.every, full=a.transfer == "full",
+                                      checkpoint=ckpt)
     if a.out:
-        save(a.out, run, norms, snaps, status, dict(driver="stenosis_fsi_interpolating", h=a.h, k=a.k, R=a.R,
-                                                    dt=a.dt, steps=a.steps, transfer=a.transfer, tau_F=TAU_F))
+        save(a.out, run, norms, snaps, status, params)
