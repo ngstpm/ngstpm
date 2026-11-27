@@ -16,7 +16,7 @@ from ngsolve import BitArray
 import elastodynamics_spectrum as es
 from elasticity_tpm import EXAMPLES, prune, _project, _teeth, _keep_largest_component, _remove
 from netgen.meshing import MeshPoint, Pnt, PointId
-from ngsolve import Mesh, VOL
+from ngsolve import BND, Mesh, VOL
 from ngstpm import boundary_facets, transfer_paths
 
 
@@ -115,7 +115,8 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
     inside = an absolute distance into Omega, so that it counts as a vertex of D_h. A move
     that would invert an element or bring its minimum angle below min(min_angle, the angle
     before) is undone (the largest move of the element first), and the other endpoint of the
-    edge is tried. D_h of the new mesh (all vertices with phi < 0) then has every vertex of
+    edge is tried. Vertices with |phi| <= inside (exactly on Gamma, e.g. lattice points of a
+    circle on a structured grid) are shifted inside as well. D_h of the new mesh (all vertices with phi < 0) then has every vertex of
     Gamma_h on Gamma up to inside, unless a move was refused. The mesh is modified in place;
     returns (the new Mesh, number of snapped vertices, number refused)."""
     P0 = np.array([mesh[v].point for v in mesh.vertices])
@@ -123,9 +124,10 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
     area0, ang0 = _quality(P0, tris)
     sgn = np.sign(area0)
     val = np.array([phi(*X) for X in P0])
+    on = set(np.flatnonzero(np.abs(val) <= inside))  # already on Gamma: shifted inside below
     edges = {tuple(sorted((t[i], t[(i + 1) % 3]))) for t in tris for i in range(3)}
-    cut = [(a, b) for a, b in edges if val[a] * val[b] < 0]
-    ends = sorted({v for e in cut for v in e})
+    cut = [(a, b) for a, b in edges if val[a] * val[b] < 0 and not {a, b} & on]
+    ends = sorted({v for e in cut for v in e} | on)
     target, dist = {}, {}
     for v in ends:
         T = _project(phi, P0[v])
@@ -137,7 +139,7 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
     tried = {e: {choice[e]} for e in cut}
     refused = 0
     for _ in range(rounds):
-        moved = set(choice.values())
+        moved = set(choice.values()) | on
         P = P0.copy()
         for v in moved:
             P[v] = target[v]
@@ -162,9 +164,89 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
         choice = {e: v for e, v in choice.items() if v is not None}
         tried = {e: tried[e] for e in choice}
     pts = mesh.ngmesh.Points()
-    for v in set(choice.values()):
+    for v in set(choice.values()) | on:
         pts[PointId(v + 1)] = MeshPoint(Pnt(*target[v], 0))
-    return Mesh(mesh.ngmesh), len(set(choice.values())), refused
+    return Mesh(mesh.ngmesh), len(set(choice.values()) | on), refused
+
+
+def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0.3, 0.1, 0.03),
+           inside=1e-8):
+    """Smart Laplacian smoothing around a snapped mesh: the vertices within `rings` edges of a
+    vertex moved by the snap (positions P0 before it), and not moved themselves, go towards the
+    centroid of their neighbours (the fractions `steps` of the way are tried) when that raises
+    the minimum angle of the elements of D_h in their star (no element may invert); the sign of phi at the vertex is kept, so D_h, Gamma_h and
+    the snapped vertices are unchanged. The snapped vertices themselves slide along Gamma: their
+    candidate is the projection onto Gamma (then inside into Omega) of the step towards the
+    centroid, so that two snapped vertices bunched together spread out. Besides the centroid
+    steps, a pattern search is tried: the fractions `pattern` of the mean neighbour distance
+    along the tangent of Gamma (snapped vertices) or in 8 directions (the others). Gauss-Seidel sweeps
+    until no vertex moves. The mesh is modified in place; returns (the new Mesh, number of
+    smoothed vertices)."""
+    P = np.array([mesh[v].point for v in mesh.vertices])
+    tris = np.array([[v.nr for v in el.vertices] for el in mesh.Elements(VOL)])
+    sgn = np.sign(_quality(P0, tris)[0])
+    snapped = set(np.flatnonzero(np.linalg.norm(P - P0, axis=1) > 0))
+    nbr = {v: set() for v in range(len(P))}
+    for t in tris:
+        for i in range(3):
+            nbr[t[i]].update((t[(i + 1) % 3], t[(i + 2) % 3]))
+    bnd = {v.nr for e in mesh.Elements(BND) for v in e.vertices}
+    free, front = set(), set(snapped)
+    for _ in range(rings):
+        front = {w for v in front for w in nbr[v]} - snapped - free - bnd
+        free |= front
+    free -= snapped
+    movable = free | (snapped - bnd)
+    star = {v: np.flatnonzero((tris == v).any(1)) for v in movable}
+    side = {v: np.sign(phi(*P[v])) for v in movable}
+
+    def onto_gamma(Y):
+        T = _project(phi, Y)
+        n = np.array(_grad_np(phi, T))
+        return T - inside * n / np.linalg.norm(n)
+
+    inD = np.array([phi(*X) < 0 for X in P])[tris].all(1)  # unchanged: the signs are kept
+
+    def worst(v, X):
+        Q = P.copy()
+        Q[v] = X
+        area, ang = _quality(Q, tris[star[v]])
+        if not (sgn[star[v]] * area > 0).all():
+            return -1.0
+        ang = ang[inD[star[v]]]
+        return ang.min() if len(ang) else 90.0
+
+    done = set()
+    for _ in range(sweeps):
+        changed = False
+        for v in sorted(movable):
+            nb = P[sorted(nbr[v])]
+            r = np.linalg.norm(nb - P[v], axis=1).mean()
+            if v in snapped:  # slide along the tangent of Gamma
+                n = np.array(_grad_np(phi, P[v]))
+                dirs = [np.array([-n[1], n[0]]) / np.linalg.norm(n)]
+                dirs.append(-dirs[0])
+            else:
+                dirs = [np.array([np.cos(a), np.sin(a)]) for a in np.arange(8) * np.pi / 4]
+            cands = [P[v] + s * (nb.mean(0) - P[v]) for s in steps]
+            cands += [P[v] + s * r * d for s in pattern for d in dirs]
+            best, X = worst(v, P[v]), None
+            for Y in cands:
+                if v in snapped:
+                    Y = onto_gamma(Y)
+                q = worst(v, Y)
+                if q > best + 1e-9 and np.sign(phi(*Y)) == side[v]:
+                    best, X = q, Y
+            if X is not None:
+                P[v] = X
+                done.add(v)
+                changed = True
+        if not changed:
+            break
+    pts = mesh.ngmesh.Points()
+    for v in done:
+        pts[PointId(v + 1)] = MeshPoint(Pnt(*P[v], 0))
+    return Mesh(mesh.ngmesh.Copy()), len(done)  # a fresh copy: no stale point-search tree
 
 
 def _grad_np(phi, X, d=1e-7):
@@ -206,12 +288,17 @@ def domain(case, mesh, variant):
 
 def snapped(case, mesh, variant):
     """(mesh, phi, D) of a snapping variant "snap:alpha" (from the unpruned D_h) or "psnap:alpha"
-    (from the pruned one); other variants as domain() on the unchanged mesh."""
+    (from the pruned one), "closest:angle" (snap_closest), "pclosest:angle" (then pruned),
+    "sclosest:angle" (snap_closest, then smooth); other variants as domain() on the unchanged mesh."""
     name, _, c = variant.partition(":")
-    if name in ("closest", "pclosest"):
+    if name in ("closest", "pclosest", "sclosest"):
         phi = es.EXAMPLES[es.CASES[case]]
+        P0 = np.array([mesh[v].point for v in mesh.vertices])
         mesh, n, refused = snap_closest(mesh, phi, float(c) if c else 10.0)
         print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
+        if name == "sclosest":
+            mesh, m = smooth(mesh, phi, P0)
+            print(f"smooth: {m} vertices moved", flush=True)
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
         return (mesh, *domain(case, mesh, variant))

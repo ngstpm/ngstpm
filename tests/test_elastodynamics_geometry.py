@@ -52,3 +52,41 @@ def test_snapped_kidney_displacement_growth_drops():
     after = es.dense_spectrum(es.build("displacement", mesh, 1, 0.01, phi, D, ".*"))
     assert before.real.max() > 1.0
     assert after.real.max() < 1e-3 * np.abs(after).max()
+
+
+def structured(h, L=1.3):
+    from ngsolve.meshes import MakeStructured2DMesh
+    N = round(2 * L / h)
+    return MakeStructured2DMesh(quads=False, nx=N, ny=N, mapping=lambda x, y: (2 * L * x - L, 2 * L * y - L))
+
+
+def test_snap_closest_takes_vertices_on_gamma():
+    """Structured grid h = 0.1: 12 lattice points lie exactly on the unit circle (disk). They
+    are shifted inside, so their elements stay in D_h and the paths stay short."""
+    phi = EXAMPLES[CASES["disk"]]
+    mesh, n, refused = eg.snap_closest(structured(0.1), phi)
+    D = unfitted_domain(mesh, phi)[0]
+    assert refused == 0 and eg.offsets(mesh, phi, D)[:, 2].max() < 0.1
+
+
+@pytest.mark.parametrize("case", ["disk", "kidney"])
+def test_smooth_repairs_snapped_structured_grid(case):
+    """Structured grid h = 0.1: snap-to-closest leaves angles of 11 degrees in D_h; the smoothing
+    (snapped vertices sliding along Gamma) brings them above 30 degrees, keeps D_h and keeps
+    Gamma_h on Gamma."""
+    phi = EXAMPLES[CASES[case]]
+    mesh = structured(0.1)
+    P0 = np.array([mesh[v].point for v in mesh.vertices])
+    mesh, _, _ = eg.snap_closest(mesh, phi)
+    D0 = unfitted_domain(mesh, phi)[0]
+    mesh, m = eg.smooth(mesh, phi, P0)
+    D = unfitted_domain(mesh, phi)[0]
+    assert m > 0 and all(D[i] == D0[i] for i in range(mesh.ne))
+    P = np.array([mesh[v].point for v in mesh.vertices])
+    tris = np.array([[v.nr for v in el.vertices] for el in mesh.Elements(VOL)])
+    area, ang = eg._quality(P, tris)
+    inD = np.array([D[i] for i in range(mesh.ne)])
+    assert (np.sign(area) == np.sign(area[0])).all() and ang[inD].min() > 30
+    gamma = boundary_facets(mesh, D)[0]
+    verts = {v for e in mesh.facets if gamma[e.nr] for v in e.vertices}
+    assert max(abs(phi(*mesh[v].point)) for v in verts) < 1e-6
