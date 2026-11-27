@@ -264,6 +264,45 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     return Mesh(mesh.ngmesh.Copy()), len(done)  # a fresh copy: no stale point-search tree
 
 
+def tuck(mesh, phi, D, factor=1.5, rounds=5, npts=17):
+    """Pull Gamma_h inside Omega: on a concave part of Gamma the chord between two vertices on
+    Gamma lies outside Omega, and a face of Gamma_h outside Omega carried a real generator
+    eigenvalue (structured kidney h = 0.1, k = 3: lambda 426, all energy on that element, with
+    R = 0.18). Both endpoints of a face with max phi = b > 0 on it move factor * b inward along
+    grad phi, for up to `rounds` rounds, until no face of Gamma_h has phi > 0. Signs of phi only
+    decrease, so D_h is unchanged. The mesh is modified in place; returns (the new Mesh, the max
+    phi on Gamma_h after, the number of moved vertices, the number of inverted elements)."""
+    g = boundary_facets(mesh, D)[0]
+    F = [tuple(v.nr for v in e.vertices) for e in mesh.facets if g[e.nr]]
+    P = np.array([mesh[v].point for v in mesh.vertices])
+    tris = np.array([[v.nr for v in el.vertices] for el in mesh.Elements(VOL)])
+    sgn = np.sign(_quality(P, tris)[0])
+    s = np.linspace(0, 1, npts)[:, None]
+
+    def bulge(a, b):
+        return max(phi(*X) for X in P[a] + s * (P[b] - P[a]))
+
+    moved = set()
+    for _ in range(rounds):
+        need = {}
+        for a, b in F:
+            m = bulge(a, b)
+            if m > 0:
+                for v in (a, b):
+                    need[v] = max(need.get(v, 0.0), factor * m)
+        if not need:
+            break
+        for v, d in need.items():
+            n = np.array(_grad_np(phi, P[v]))
+            P[v] = P[v] - d * n / np.linalg.norm(n)
+        moved |= set(need)
+    inverted = int((sgn * _quality(P, tris)[0] <= 0).sum())
+    pts = mesh.ngmesh.Points()
+    for v in moved:
+        pts[PointId(v + 1)] = MeshPoint(Pnt(*P[v], 0))
+    return Mesh(mesh.ngmesh.Copy()), max(bulge(a, b) for a, b in F), len(moved), inverted
+
+
 def _grad_np(phi, X, d=1e-7):
     return [(phi(X[0] + d, X[1]) - phi(X[0] - d, X[1])) / (2 * d),
             (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)]
@@ -314,16 +353,20 @@ def domain(case, mesh, variant):
 def snapped(case, mesh, variant):
     """(mesh, phi, D) of a snapping variant "snap:alpha" (from the unpruned D_h) or "psnap:alpha"
     (from the pruned one), "closest:angle" (snap_closest), "pclosest:angle" (then pruned),
-    "sclosest:angle" (snap_closest, then smooth); other variants as domain() on the unchanged mesh."""
+    "sclosest:angle" (snap_closest, then smooth), "tclosest:angle" / "tsclosest:angle" (the same,
+    then tuck: Gamma_h inside Omega); other variants as domain() on the unchanged mesh."""
     name, _, c = variant.partition(":")
-    if name in ("closest", "pclosest", "sclosest"):
+    if name in ("closest", "pclosest", "sclosest", "tclosest", "tsclosest"):
         phi = es.EXAMPLES[es.CASES[case]]
         P0 = np.array([mesh[v].point for v in mesh.vertices])
         mesh, n, refused = snap_closest(mesh, phi, float(c) if c else 10.0)
         print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
-        if name == "sclosest":
+        if name in ("sclosest", "tsclosest"):
             mesh, m = smooth(mesh, phi, P0)
             print(f"smooth: {m} vertices moved", flush=True)
+        if name in ("tclosest", "tsclosest"):
+            mesh, b, m, inv = tuck(mesh, phi, domain(case, mesh, "unpruned")[1])
+            print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
         return (mesh, *domain(case, mesh, variant))

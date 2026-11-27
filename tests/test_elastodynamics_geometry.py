@@ -90,3 +90,14 @@ def test_smooth_repairs_snapped_structured_grid(case):
     gamma = boundary_facets(mesh, D)[0]
     verts = {v for e in mesh.facets if gamma[e.nr] for v in e.vertices}
     assert max(abs(phi(*mesh[v].point)) for v in verts) < 1e-6
+
+
+def test_tuck_removes_the_bulge_mode():
+    """Structured kidney h = 0.1, k = 3, velocity form: after snap-to-closest a face of Gamma_h
+    on a concave part of Gamma lies outside Omega and carries a real eigenvalue (rate ~ 400);
+    tucking Gamma_h inside Omega removes it and keeps D_h."""
+    mesh, phi, D = eg.snapped("kidney", eg.load_mesh("structured:0.1"), "closest:10")
+    assert eg.probe("velocity", mesh, 3, phi, D)[0] > 100
+    mesh, phi, D2 = eg.snapped("kidney", eg.load_mesh("structured:0.1"), "tclosest:10")
+    assert all(D[i] == D2[i] for i in range(mesh.ne))
+    assert eg.probe("velocity", mesh, 3, phi, D2)[0] < 1e-3
