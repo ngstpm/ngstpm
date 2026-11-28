@@ -35,6 +35,12 @@ the first step is Stokes (q = 0, S = mu).
 
 Tu's stenosis: the geometry, data and outputs of axisymmetric_ns.py (nu = mu = 2/Re); wall
 shear tau_w / tau_P = -t . sigma_h n / (4 mu).
+
+Observed (D_s = 0.75, k = 2, h = 0.5, Picard 24 / 29 / 68 at Re = 100 / 200 / 500): peak
+tau_w/tau_P 22.14 / 28.23 / - (hnear 0.1, local), 22.66 / 30.05 / 43.88 (hnear 0.05, COSMOS
+4414273), 23.02 / 30.62 / 45.91 (hnear 0.025, COSMOS 4414274); converged Taylor-Hood
+(axisymmetric_ns.py) 22.99 / 30.56 / 45.98, i.e. within 0.2 %. Reattachment Z = 5.49 / 9.99 /
+23.03 at hnear 0.025.
 """
 import numpy as np
 from ngsolve import *
