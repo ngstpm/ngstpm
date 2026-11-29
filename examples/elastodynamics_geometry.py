@@ -220,16 +220,34 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
 
     cap = {e: bulge(P, e) for e in count if count[e] == 1}
 
-    def worst(v, X):
-        Q = P.copy()
-        Q[v] = X
-        area, ang = _quality(Q, tris[star[v]])
-        if not (sgn[star[v]] * area > 0).all():
-            return -1.0
-        if v in snapped and any(bulge(Q, e) > cap[e] + 1e-12 for e in faces[v]):
-            return -1.0
-        ang = ang[inD[star[v]]]
-        return ang.min() if len(ang) else 90.0
+    S9 = np.linspace(0, 1, 9)[None, None, :, None]
+
+    def worst_all(v, X):
+        """worst(v, X[k]) for every row of X (K, 2): the min angle over the elements of D_h in
+        the star of v moved to X[k], -1 if an element inverts or (snapped v) a face bulges."""
+        T = tris[star[v]]
+        C = np.broadcast_to(P[T], (len(X), *T.shape, 2)).copy()  # (K, T, 3, 2)
+        C[:, T == v] = X[:, None]
+        a, b, c = C[:, :, 0], C[:, :, 1], C[:, :, 2]
+        u, w = b - a, c - a
+        area = 0.5 * (u[..., 0] * w[..., 1] - u[..., 1] * w[..., 0])
+        ang = []
+        for p, q, r in ((a, b, c), (b, c, a), (c, a, b)):
+            x, y = q - p, r - p
+            ang.append(np.degrees(np.arccos(np.clip((x * y).sum(-1) / np.sqrt((x * x).sum(-1))
+                                                     / np.sqrt((y * y).sum(-1)), -1, 1))))
+        ang = np.min(ang, axis=0)[:, inD[star[v]]]
+        out = ang.min(1) if ang.shape[1] else np.full(len(X), 90.0)
+        out[~(sgn[star[v]] * area > 0).all(1)] = -1.0
+        if v in snapped and faces[v]:
+            E = np.array(faces[v])  # (F, 2)
+            A = np.broadcast_to(P[E[:, 0]], (len(X), len(E), 2)).copy()
+            B = np.broadcast_to(P[E[:, 1]], (len(X), len(E), 2)).copy()
+            A[:, E[:, 0] == v], B[:, E[:, 1] == v] = X[:, None], X[:, None]
+            Y = A[:, :, None] + S9 * (B - A)[:, :, None]  # (K, F, 9, 2)
+            m = np.maximum(0.0, np.asarray(phi(Y[..., 0], Y[..., 1])).max(2))
+            out[(m > np.array([cap[tuple(e)] for e in E]) + 1e-12).any(1)] = -1.0
+        return out
 
     done = set()
     for _ in range(sweeps):
@@ -245,13 +263,15 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
                 dirs = [np.array([np.cos(a), np.sin(a)]) for a in np.arange(8) * np.pi / 4]
             cands = [P[v] + s * (nb.mean(0) - P[v]) for s in steps]
             cands += [P[v] + s * r * d for s in pattern for d in dirs]
-            best, X = worst(v, P[v]), None
-            for Y in cands:
-                if v in snapped:
-                    Y = onto_gamma(Y)
-                q = worst(v, Y)
-                if q > best + 1e-9 and np.sign(phi(*Y)) == side[v]:
-                    best, X = q, Y
+            if v in snapped:
+                cands = [onto_gamma(Y) for Y in cands]
+            Y = np.array([P[v]] + cands)
+            q = worst_all(v, Y)
+            ok = np.sign(phi(Y[:, 0], Y[:, 1])) == side[v]
+            best, X = q[0], None
+            for k in range(1, len(Y)):
+                if q[k] > best + 1e-9 and ok[k]:
+                    best, X = q[k], Y[k]
             if X is not None:
                 P[v] = X
                 done.add(v)
