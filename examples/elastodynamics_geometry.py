@@ -303,6 +303,41 @@ def tuck(mesh, phi, D, factor=1.5, rounds=5, npts=17):
     return Mesh(mesh.ngmesh.Copy()), max(bulge(a, b) for a, b in F), len(moved), inverted
 
 
+def check(mesh, phi, exempt=(), npts=17):
+    """Acceptance numbers of a mesh for D_h = {phi < 0 at all vertices}: (number of inverted
+    elements, min angle (deg) over D_h, max phi on npts points per face of Gamma_h, max |phi| at
+    the vertices of Gamma_h not in exempt, max |phi| at all of them). exempt: vertices allowed
+    off Gamma (snapped() sets mesh.off_gamma: tucked vertices and those of refused cut edges)."""
+    P = mesh.ngmesh.Coordinates()[:, :2].copy()
+    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
+    area, ang = _quality(P, tris)
+    inverted = int((np.sign(area) != np.sign(np.median(area))).sum() + (area == 0).sum())
+    val = np.asarray(phi(P[:, 0], P[:, 1]), dtype=float)
+    inD = (val[tris] < 0).all(1)
+    F = _gamma_h_faces(tris, inD)
+    s = np.linspace(0, 1, npts)[None, :, None]
+    X = P[F[:, 0]][:, None] + s * (P[F[:, 1]] - P[F[:, 0]])[:, None]
+    bulge = float(np.max(phi(X[..., 0], X[..., 1])))
+    V = np.unique(F)
+    on = np.setdiff1d(V, np.asarray(list(exempt), dtype=int))
+    return (inverted, float(ang[inD].min()), bulge, float(np.abs(val[on]).max()) if len(on) else 0.0,
+            float(np.abs(val[V]).max()))
+
+
+def _gamma_h_faces(tris, inD):
+    """The faces of Gamma_h (sorted vertex pairs): edges of exactly one element of D_h."""
+    e = np.sort(tris[inD][:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    e, c = np.unique(e, axis=0, return_counts=True)
+    return e[c == 1]
+
+
+def _gamma_h_vertices(mesh, phi):
+    """The vertices of Gamma_h for D_h = {phi < 0 at all vertices}."""
+    P = mesh.ngmesh.Coordinates()
+    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
+    return np.unique(_gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)))
+
+
 def _grad_np(phi, X, d=1e-7):
     return [(phi(X[0] + d, X[1]) - phi(X[0] - d, X[1])) / (2 * d),
             (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)]
@@ -361,12 +396,17 @@ def snapped(case, mesh, variant):
         P0 = np.array([mesh[v].point for v in mesh.vertices])
         mesh, n, refused = snap_closest(mesh, phi, float(c) if c else 10.0)
         print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
+        V, P1 = _gamma_h_vertices(mesh, phi), mesh.ngmesh.Coordinates()
+        off = set(V[np.abs(phi(P1[V, 0], P1[V, 1])) > 1e-6])  # the vertices of refused cut edges
         if name in ("sclosest", "tsclosest"):
             mesh, m = smooth(mesh, phi, P0)
             print(f"smooth: {m} vertices moved", flush=True)
         if name in ("tclosest", "tsclosest"):
+            P1 = mesh.ngmesh.Coordinates().copy()
             mesh, b, m, inv = tuck(mesh, phi, domain(case, mesh, "unpruned")[1])
             print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
+            off |= set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)))
+        mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
         return (mesh, *domain(case, mesh, variant))

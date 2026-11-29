@@ -101,3 +101,14 @@ def test_tuck_removes_the_bulge_mode():
     mesh, phi, D2 = eg.snapped("kidney", eg.load_mesh("structured:0.1"), "tclosest:10")
     assert all(D[i] == D2[i] for i in range(mesh.ne))
     assert eg.probe("velocity", mesh, 3, phi, D2)[0] < 1e-3
+
+
+@pytest.mark.parametrize("h", [0.1, 0.05])
+@pytest.mark.parametrize("case", ["disk", "kidney"])
+def test_snap_smooth_tuck_acceptance(case, h):
+    """Structured grids, tsclosest:10: no inverted element, min angle over D_h >= 30 degrees,
+    Gamma_h inside Omega (max phi on its faces <= 0) and its vertices on Gamma up to the inward
+    shift, except the tucked ones and those of refused cut edges."""
+    mesh, phi, D = eg.snapped(case, eg.load_mesh(f"structured:{h}"), "tsclosest:10")
+    inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
+    assert inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
