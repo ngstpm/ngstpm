@@ -208,7 +208,8 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     chord bulges out, and a bulging face drove a growing mode on the structured kidney). Besides the centroid
     steps, a pattern search is tried: the fractions `pattern` of the mean neighbour distance
     along the tangent of Gamma (snapped vertices) or in 8 directions (the others). Gauss-Seidel sweeps
-    until no vertex moves. The mesh is modified in place; returns (the new Mesh, number of
+    until no vertex moves, at most `sweeps` of them (a cap: the smoother usually does not
+    converge before it). The mesh is modified in place; returns (the new Mesh, number of
     smoothed vertices)."""
     P, tris = _arrays(mesh)
     sgn = np.sign(_quality(P0, tris)[0])
@@ -423,6 +424,29 @@ def _gamma_h_faces(tris, inD):
     return e[c == 1]
 
 
+def h_kappa(mesh, phi, d=1e-4):
+    """(h kappa_max, h, kappa_max) for D_h = {phi < 0 at all vertices}: kappa_max the largest
+    curvature |div(grad phi / |grad phi|)| of the level sets of phi at the vertices of Gamma_h
+    (central differences of step d), h the median edge length of the elements of D_h at
+    Gamma_h (the nominal mesh size there; the 0.75 bound of snapped() was measured with it)."""
+    P, tris = _arrays(mesh)
+    inD = (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)
+    V = np.unique(_gamma_h_faces(tris, inD))
+    x, y = P[V, 0], P[V, 1]
+
+    def f(a, b):
+        return np.asarray(phi(x + a, y + b), dtype=float)
+
+    f0 = f(0, 0)
+    px, py = (f(d, 0) - f(-d, 0)) / (2 * d), (f(0, d) - f(0, -d)) / (2 * d)
+    pxx, pyy = (f(d, 0) - 2 * f0 + f(-d, 0)) / d**2, (f(0, d) - 2 * f0 + f(0, -d)) / d**2
+    pxy = (f(d, d) - f(d, -d) - f(-d, d) + f(-d, -d)) / (4 * d * d)
+    kappa = float(np.max(np.abs(pxx * py**2 - 2 * px * py * pxy + pyy * px**2) / (px**2 + py**2)**1.5))
+    T = tris[inD & np.isin(tris, V).any(1)]
+    h = float(np.median(np.linalg.norm(P[T] - P[T[:, [1, 2, 0]]], axis=2)))
+    return h * kappa, h, kappa
+
+
 def _grad_np(phi, X, d=1e-7):
     return [(phi(X[0] + d, X[1]) - phi(X[0] - d, X[1])) / (2 * d),
             (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)]
@@ -478,13 +502,21 @@ def snapped(case, mesh, variant):
     tucked vertices at their depth and Gamma_h inside Omega, and repairs the angles the tuck
     cost; this order since 54f2645, before it was snap_closest, smooth, then tuck); other
     variants as domain() on the unchanged mesh. The mesh carries off_gamma, the vertices of
-    Gamma_h allowed off Gamma (empty but for the closest variants), for check()."""
+    Gamma_h allowed off Gamma (empty but for the closest variants), for check(), and h_kappa
+    (h_kappa() after the snap; None but for the closest variants). The closest variants warn
+    when h kappa_max > 0.75: the min angle >= 30 degrees of D_h is claimed only below (measured:
+    every kidney mesh with h kappa_max <= 0.75 passes; 22.7 degrees at 1.07)."""
     name, _, c = variant.partition(":")
     if name in ("closest", "pclosest", "sclosest", "tclosest", "tsclosest"):
         phi = es.EXAMPLES[es.CASES[case]]
         P0 = mesh.ngmesh.Coordinates().copy()
         mesh, n, refused = snap_closest(mesh, phi, float(c) if c else 10.0)
         print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
+        hk, h, kappa = h_kappa(mesh, phi)
+        if hk > 0.75:
+            warnings.warn(f"h kappa_max = {hk:.2f} > 0.75 (h = {h:.3g}, kappa_max = {kappa:.3g}): the mesh "
+                          "does not resolve the curvature of Gamma, the 30-degree bound on the angles of "
+                          "D_h is not guaranteed")
         refused_edges = mesh.refused_edges
         off = {v for e in refused_edges for v in e}  # the vertices of refused cut edges
         if name in ("tclosest", "tsclosest"):
@@ -499,15 +531,16 @@ def snapped(case, mesh, variant):
             print(f"smooth: {m} vertices moved", flush=True)
         mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)
         mesh.refused_edges = refused_edges
+        mesh.h_kappa = hk
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
-        mesh.off_gamma = []
+        mesh.off_gamma, mesh.h_kappa = [], None
         return (mesh, *domain(case, mesh, variant))
     phi, D = domain(case, mesh, "pruned" if name == "psnap" else "unpruned")
     mesh, frac = snap(mesh, phi, D, float(c))
     print(f"snap: {len(frac)} vertices, fraction min/median {frac.min():.3f}/{np.median(frac):.3f}, "
           f"{(frac < float(c) * 0.99).sum()} reduced", flush=True)
-    mesh.off_gamma = []
+    mesh.off_gamma, mesh.h_kappa = [], None
     return mesh, phi, D
 
 

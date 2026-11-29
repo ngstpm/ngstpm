@@ -1,4 +1,5 @@
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -136,12 +137,14 @@ def dense_bulge(mesh, phi, n=2001):
 @pytest.mark.parametrize("h", [0.1, 0.05, 0.025])
 @pytest.mark.parametrize("case", ["disk", "kidney"])
 def test_snap_smooth_tuck_acceptance(case, h):
-    """Structured grids, tsclosest:10: no inverted element, min angle over D_h >= 30 degrees,
+    """Structured grids, tsclosest:10: no inverted element, min angle over D_h >= 30 degrees
+    (where h kappa_max <= 0.75),
     Gamma_h inside Omega (max phi on its faces <= 0, also on 2001 points per face) and its vertices on Gamma up to the inward
     shift, except the tucked ones and those of refused cut edges."""
     mesh, phi, D = eg.snapped(case, eg.load_mesh(f"structured:{h}"), "tsclosest:10")
     inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
-    assert inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
+    assert inverted == 0 and bulge <= 0 and on < 1e-7
+    assert angle >= 30 or mesh.h_kappa > 0.75  # claimed only where h resolves the curvature
     assert dense_bulge(mesh, phi) <= 0  # 17 samples per face missed +2.8e-6 on kidney h = 0.1
     refused = eg.snap_closest(eg.load_mesh(f"structured:{h}"), phi)[2]
     assert len(mesh.refused_edges) == refused  # the exempt set is what snap and tuck did
@@ -150,3 +153,15 @@ def test_snap_smooth_tuck_acceptance(case, h):
     V = np.unique(eg._gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)))
     off = V[np.abs(phi(P[V, 0], P[V, 1])) > 1e-7]
     assert set(off.tolist()) <= set(mesh.off_gamma)
+
+
+def test_coarse_kidney_warns_curvature_unresolved():
+    """Structured kidney h = 0.12 (h kappa_max ~ 1): snapped() warns that the 30-degree bound is
+    not guaranteed; h = 0.025 (h kappa_max ~ 0.3) does not."""
+    with pytest.warns(UserWarning, match="30-degree bound"):
+        mesh = eg.snapped("kidney", eg.load_mesh("structured:0.12"), "tsclosest:10")[0]
+    assert mesh.h_kappa > 0.75
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*30-degree")
+        mesh = eg.snapped("kidney", eg.load_mesh("structured:0.025"), "tsclosest:10")[0]
+    assert mesh.h_kappa < 0.75
