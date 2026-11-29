@@ -195,9 +195,10 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     centroid of their neighbours (the fractions `steps` of the way are tried) when that raises
     the minimum angle of the elements of D_h in their star (no element may invert); the sign of phi at the vertex is kept, so D_h, Gamma_h and
     the snapped vertices are unchanged. The snapped vertices themselves slide along Gamma: their
-    candidate is the projection onto Gamma (then inside into Omega) of the step towards the
+    candidate is the projection onto Gamma (then back into Omega by the larger of inside and the
+    vertex's distance to Gamma, so that a tucked vertex stays tucked) of the step towards the
     centroid, so that two snapped vertices bunched together spread out; a slide may not push a
-    face of Gamma_h further outside Omega than after the snap (on concave parts of Gamma a longer
+    face of Gamma_h further outside Omega than before smoothing (on concave parts of Gamma a longer
     chord bulges out, and a bulging face drove a growing mode on the structured kidney). Besides the centroid
     steps, a pattern search is tried: the fractions `pattern` of the mean neighbour distance
     along the tangent of Gamma (snapped vertices) or in 8 directions (the others). Gauss-Seidel sweeps
@@ -222,16 +223,18 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     val = np.asarray(phi(P[:, 0], P[:, 1]), dtype=float)
     side = np.sign(val)
 
-    def onto_gamma(Y):
+    depth = {v: max(inside, np.linalg.norm(P[v] - _project(phi, P[v]))) for v in snapped}
+
+    def onto_gamma(Y, v):  # onto Gamma, then back inside Omega to the depth of v (tucked: kept)
         T = _project(phi, Y)
         n = np.array(_grad_np(phi, T))
-        return T - inside * n / np.linalg.norm(n)
+        return T - depth[v] * n / np.linalg.norm(n)
 
     inD = (val < 0)[tris].all(1)  # unchanged: the signs are kept
     movable = {v for v in movable if inD[star(v)].any()}  # no element of D_h: never moves
     G = _gamma_h_faces(tris, inD)
-    S9 = np.linspace(0, 1, 9)[None, None, :, None]
-    Y = P[G[:, 0]][:, None] + S9[0] * (P[G[:, 1]] - P[G[:, 0]])[:, None]
+    S = np.linspace(0, 1, 17)[None, None, :, None]  # as tuck and check
+    Y = P[G[:, 0]][:, None] + S[0] * (P[G[:, 1]] - P[G[:, 0]])[:, None]
     capG = np.maximum(0.0, np.asarray(phi(Y[..., 0], Y[..., 1])).max(1))  # bulge after the snap
     faces = {v: np.flatnonzero((G == v).any(1)) for v in snapped}  # rows of G at v
 
@@ -258,7 +261,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
             A = np.broadcast_to(P[E[:, 0]], (len(X), len(E), 2)).copy()
             B = np.broadcast_to(P[E[:, 1]], (len(X), len(E), 2)).copy()
             A[:, E[:, 0] == v], B[:, E[:, 1] == v] = X[:, None], X[:, None]
-            Y = A[:, :, None] + S9 * (B - A)[:, :, None]  # (K, F, 9, 2)
+            Y = A[:, :, None] + S * (B - A)[:, :, None]  # (K, F, 17, 2)
             m = np.maximum(0.0, np.asarray(phi(Y[..., 0], Y[..., 1])).max(2))
             out[(m > capG[faces[v]] + 1e-12).any(1)] = -1.0
         return out
@@ -284,7 +287,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
             cands = [P[v] + s * (nb.mean(0) - P[v]) for s in steps]
             cands += [P[v] + s * r * d for s in pattern for d in dirs]
             if v in snapped:
-                cands = [onto_gamma(Y) for Y in cands]
+                cands = [onto_gamma(Y, v) for Y in cands]
             Y = np.array([P[v]] + cands)
             q = worst_all(v, Y)
             ok = np.sign(phi(Y[:, 0], Y[:, 1])) == side[v]
@@ -429,8 +432,10 @@ def domain(case, mesh, variant):
 def snapped(case, mesh, variant):
     """(mesh, phi, D) of a snapping variant "snap:alpha" (from the unpruned D_h) or "psnap:alpha"
     (from the pruned one), "closest:angle" (snap_closest), "pclosest:angle" (then pruned),
-    "sclosest:angle" (snap_closest, then smooth), "tclosest:angle" / "tsclosest:angle" (the same,
-    then tuck: Gamma_h inside Omega); other variants as domain() on the unchanged mesh."""
+    "sclosest:angle" (snap_closest, then smooth), "tclosest:angle" (snap_closest, then tuck:
+    Gamma_h inside Omega), "tsclosest:angle" (snap_closest, tuck, then smooth, which keeps the
+    tucked vertices at their depth and Gamma_h inside Omega, and repairs the angles the tuck
+    cost); other variants as domain() on the unchanged mesh."""
     name, _, c = variant.partition(":")
     if name in ("closest", "pclosest", "sclosest", "tclosest", "tsclosest"):
         phi = es.EXAMPLES[es.CASES[case]]
@@ -439,14 +444,14 @@ def snapped(case, mesh, variant):
         print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
         V, P1 = _gamma_h_vertices(mesh, phi), mesh.ngmesh.Coordinates()
         off = set(V[np.abs(phi(P1[V, 0], P1[V, 1])) > 1e-6])  # the vertices of refused cut edges
-        if name in ("sclosest", "tsclosest"):
-            mesh, m = smooth(mesh, phi, P0)
-            print(f"smooth: {m} vertices moved", flush=True)
         if name in ("tclosest", "tsclosest"):
             P1 = mesh.ngmesh.Coordinates().copy()
             mesh, b, m, inv = tuck(mesh, phi)
             print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
             off |= set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)))
+        if name in ("sclosest", "tsclosest"):
+            mesh, m = smooth(mesh, phi, P0)
+            print(f"smooth: {m} vertices moved", flush=True)
         mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
