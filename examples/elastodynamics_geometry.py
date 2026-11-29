@@ -233,9 +233,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     inD = (val < 0)[tris].all(1)  # unchanged: the signs are kept
     movable = {v for v in movable if inD[star(v)].any()}  # no element of D_h: never moves
     G = _gamma_h_faces(tris, inD)
-    S = np.linspace(0, 1, 17)[None, None, :, None]  # as tuck and check
-    Y = P[G[:, 0]][:, None] + S[0] * (P[G[:, 1]] - P[G[:, 0]])[:, None]
-    capG = np.maximum(0.0, np.asarray(phi(Y[..., 0], Y[..., 1])).max(1))  # bulge after the snap
+    capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the snap
     faces = {v: np.flatnonzero((G == v).any(1)) for v in movable}  # rows of G at v
 
     def worst_all(v, X):
@@ -261,8 +259,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
             A = np.broadcast_to(P[E[:, 0]], (len(X), len(E), 2)).copy()
             B = np.broadcast_to(P[E[:, 1]], (len(X), len(E), 2)).copy()
             A[:, E[:, 0] == v], B[:, E[:, 1] == v] = X[:, None], X[:, None]
-            Y = A[:, :, None] + S * (B - A)[:, :, None]  # (K, F, 17, 2)
-            m = np.maximum(0.0, np.asarray(phi(Y[..., 0], Y[..., 1])).max(2))
+            m = np.maximum(0.0, _face_max(phi, A, B))  # (K, F)
             out[(m > capG[faces[v]] + 1e-12).any(1)] = -1.0
         return out
 
@@ -323,11 +320,9 @@ def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17, inside=1e-8):
         g = boundary_facets(mesh, D)[0]
         F = np.array([[v.nr for v in e.vertices] for e in mesh.facets if g[e.nr]])
     sgn = np.sign(_quality(P, tris)[0])
-    s = np.linspace(0, 1, npts)[None, :, None]
 
     def bulge():  # max phi on each face of Gamma_h
-        X = P[F[:, 0]][:, None] + s * (P[F[:, 1]] - P[F[:, 0]])[:, None]
-        return np.asarray(phi(X[..., 0], X[..., 1])).max(1)
+        return _face_max(phi, P[F[:, 0]], P[F[:, 1]], npts)
 
     moved = np.zeros(len(P), dtype=bool)
     for _ in range(rounds):
@@ -349,7 +344,7 @@ def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17, inside=1e-8):
 
 def check(mesh, phi, exempt=(), npts=17):
     """Acceptance numbers of a mesh for D_h = {phi < 0 at all vertices}: (number of inverted
-    elements, min angle (deg) over D_h, max phi on npts points per face of Gamma_h, max |phi| at
+    elements, min angle (deg) over D_h, max phi on the faces of Gamma_h (_face_max), max |phi| at
     the vertices of Gamma_h not in exempt, max |phi| at all of them). exempt: vertices allowed
     off Gamma (snapped() sets mesh.off_gamma: tucked vertices and those of refused cut edges)."""
     P = mesh.ngmesh.Coordinates()[:, :2].copy()
@@ -359,13 +354,44 @@ def check(mesh, phi, exempt=(), npts=17):
     val = np.asarray(phi(P[:, 0], P[:, 1]), dtype=float)
     inD = (val[tris] < 0).all(1)
     F = _gamma_h_faces(tris, inD)
-    s = np.linspace(0, 1, npts)[None, :, None]
-    X = P[F[:, 0]][:, None] + s * (P[F[:, 1]] - P[F[:, 0]])[:, None]
-    bulge = float(np.max(phi(X[..., 0], X[..., 1])))
+    bulge = float(_face_max(phi, P[F[:, 0]], P[F[:, 1]], npts).max())
     V = np.unique(F)
     on = np.setdiff1d(V, np.asarray(list(exempt), dtype=int))
     return (inverted, float(ang[inD].min()), bulge, float(np.abs(val[on]).max()) if len(on) else 0.0,
             float(np.abs(val[V]).max()))
+
+
+def _face_max(phi, A, B, npts=17, iters=30):
+    """The max of phi on each segment [A, B] (A, B: arrays (..., 2); returns shape A.shape[:-1]):
+    the max over npts equispaced samples, refined by a golden-section search on the two sample
+    intervals around the best sample (17 samples alone miss a bulge of 3e-6 on the structured
+    kidney h = 0.1). The value is attained on the segment, so it never exceeds the true max."""
+    shape = A.shape[:-1]
+    A, B = A.reshape(-1, 2), B.reshape(-1, 2)
+    D = B - A
+
+    def f(t):
+        return np.asarray(phi(A[:, 0] + t * D[:, 0], A[:, 1] + t * D[:, 1]), dtype=float)
+
+    s = np.linspace(0, 1, npts)
+    X = A[:, None] + s[None, :, None] * D[:, None]
+    v = np.asarray(phi(X[..., 0], X[..., 1]), dtype=float).reshape(len(A), npts)
+    i = v.argmax(1)
+    best = v[np.arange(len(A)), i]
+    lo, hi = s[np.maximum(i - 1, 0)], s[np.minimum(i + 1, npts - 1)]
+    r = (np.sqrt(5) - 1) / 2
+    c, d = hi - r * (hi - lo), lo + r * (hi - lo)
+    fc, fd = f(c), f(d)
+    for _ in range(iters):
+        best = np.maximum(best, np.maximum(fc, fd))
+        left = fc > fd  # the max is in [lo, d]: d <- c, new c; else c <- d, new d
+        hi, lo = np.where(left, d, hi), np.where(left, lo, c)
+        x = np.where(left, hi - r * (hi - lo), lo + r * (hi - lo))
+        fx = f(x)
+        c, d = np.where(left, x, d), np.where(left, c, x)
+        fc, fd = np.where(left, fx, fd), np.where(left, fc, fx)
+    best = np.maximum(best, np.maximum(fc, fd))
+    return best.reshape(shape)
 
 
 def _gamma_h_faces(tris, inD):
