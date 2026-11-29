@@ -16,7 +16,7 @@ import numpy as np
 from ngsolve import BitArray
 
 import elastodynamics_spectrum as es
-from elasticity_tpm import EXAMPLES, prune, _project, _teeth, _keep_largest_component, _remove
+from elasticity_tpm import prune, _project, _teeth, _keep_largest_component, _remove
 from netgen.meshing import MeshPoint, Pnt, PointId
 from ngsolve import Mesh, VOL
 from ngstpm import boundary_facets, transfer_paths
@@ -201,7 +201,8 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     the minimum angle of the elements of D_h in their star (no element may invert); the sign of phi at the vertex is kept, so D_h, Gamma_h and
     the snapped vertices are unchanged. The snapped vertices themselves slide along Gamma: their
     candidate is the projection onto Gamma (then back into Omega by the larger of inside and the
-    vertex's distance to Gamma, so that a tucked vertex stays tucked) of the step towards the
+    vertex's Euclidean distance to its projection onto Gamma, not its phi, so that a tucked
+    vertex stays tucked) of the step towards the
     centroid, so that two snapped vertices bunched together spread out; a slide may not push a
     face of Gamma_h further outside Omega than before smoothing (nor may any other vertex of Gamma_h) (on concave parts of Gamma a longer
     chord bulges out, and a bulging face drove a growing mode on the structured kidney). Besides the centroid
@@ -228,9 +229,10 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     val = np.asarray(phi(P[:, 0], P[:, 1]), dtype=float)
     side = np.sign(val)
 
+    # depth: the Euclidean distance of v to its projection onto Gamma (not its phi: the kidney phi is no distance)
     depth = {v: max(inside, np.linalg.norm(P[v] - _project(phi, P[v]))) for v in snapped}
 
-    def onto_gamma(Y, v):  # onto Gamma, then back inside Omega to the depth of v (tucked: kept)
+    def onto_gamma(Y, v):  # onto Gamma, then back inside Omega by the depth of v (tucked: kept)
         T = _project(phi, Y)
         n = np.array(_grad_np(phi, T))
         return T - depth[v] * n / np.linalg.norm(n)
@@ -238,7 +240,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     inD = (val < 0)[tris].all(1)  # unchanged: the signs are kept
     movable = {v for v in movable if inD[star(v)].any()}  # no element of D_h: never moves
     G = _gamma_h_faces(tris, inD)
-    capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the snap
+    capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the tuck (tsclosest)
     faces = {v: np.flatnonzero((G == v).any(1)) for v in movable}  # rows of G at v
 
     def worst_all(v, X):
@@ -309,7 +311,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     return Mesh(mesh.ngmesh.Copy()), len(done)  # a fresh copy: no stale point-search tree
 
 
-def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17, inside=1e-8):
+def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
     """Pull Gamma_h inside Omega: on a concave part of Gamma the chord between two vertices on
     Gamma lies outside Omega, and a face of Gamma_h outside Omega carried a real generator
     eigenvalue (structured kidney h = 0.1, k = 3: lambda 426, all energy on that element, with
@@ -319,15 +321,11 @@ def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17, inside=1e-8):
     does not outlast the rounds), for up to `rounds` rounds, until no face of Gamma_h has
     phi > 0. A move that would invert an element or change the sign of phi at the vertex is
     undone, so no element inverts and D_h is unchanged. Warns if Gamma_h is still outside Omega
-    after the rounds. D: D_h (a BitArray); None takes D_h = {phi < 0 at all vertices}. The mesh
-    is modified in place; returns (the new Mesh, the max phi on Gamma_h after, the number of
-    moved vertices, the number of inverted elements)."""
+    after the rounds. D_h = {phi < 0 at all vertices}. The mesh is modified in place; returns
+    (the new Mesh, the max phi on Gamma_h after, the number of moved vertices, the number of
+    inverted elements)."""
     P, tris = _arrays(mesh)
-    if D is None:
-        F = _gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1))
-    else:
-        g = boundary_facets(mesh, D)[0]
-        F = np.array([[v.nr for v in e.vertices] for e in mesh.facets if g[e.nr]])
+    F = _gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1))
     sgn = np.sign(_quality(P, tris)[0])
 
     def bulge():  # max phi on each face of Gamma_h
@@ -478,7 +476,9 @@ def snapped(case, mesh, variant):
     "sclosest:angle" (snap_closest, then smooth), "tclosest:angle" (snap_closest, then tuck:
     Gamma_h inside Omega), "tsclosest:angle" (snap_closest, tuck, then smooth, which keeps the
     tucked vertices at their depth and Gamma_h inside Omega, and repairs the angles the tuck
-    cost); other variants as domain() on the unchanged mesh."""
+    cost; this order since 54f2645, before it was snap_closest, smooth, then tuck); other
+    variants as domain() on the unchanged mesh. The mesh carries off_gamma, the vertices of
+    Gamma_h allowed off Gamma (empty but for the closest variants), for check()."""
     name, _, c = variant.partition(":")
     if name in ("closest", "pclosest", "sclosest", "tclosest", "tsclosest"):
         phi = es.EXAMPLES[es.CASES[case]]
@@ -501,11 +501,13 @@ def snapped(case, mesh, variant):
         mesh.refused_edges = refused_edges
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
+        mesh.off_gamma = []
         return (mesh, *domain(case, mesh, variant))
     phi, D = domain(case, mesh, "pruned" if name == "psnap" else "unpruned")
     mesh, frac = snap(mesh, phi, D, float(c))
     print(f"snap: {len(frac)} vertices, fraction min/median {frac.min():.3f}/{np.median(frac):.3f}, "
           f"{(frac < float(c) * 0.99).sum()} reduced", flush=True)
+    mesh.off_gamma = []
     return mesh, phi, D
 
 
