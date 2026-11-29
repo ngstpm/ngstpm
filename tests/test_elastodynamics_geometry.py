@@ -104,15 +104,45 @@ def test_tuck_removes_the_bulge_mode():
         assert eg.probe("velocity", mesh, 3, phi, D2)[0] < 1e-3
 
 
-@pytest.mark.parametrize("h", [0.1, 0.05])
+@pytest.mark.parametrize("h", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("case", ["disk", "kidney"])
+def test_tuck_and_smooth_keep_d_h(case, h):
+    """Structured grids, the steps of tsclosest one by one: tuck leaves Gamma_h inside Omega with
+    no inverted element, and neither snap -> tuck nor tuck -> smooth changes D_h."""
+    phi = EXAMPLES[CASES[case]]
+    mesh = eg.load_mesh(f"structured:{h}")
+    P0 = mesh.ngmesh.Coordinates().copy()
+    mesh, _, _ = eg.snap_closest(mesh, phi)
+    D0 = unfitted_domain(mesh, phi)[0]
+    mesh, bulge, _, inverted = eg.tuck(mesh, phi)
+    D1 = unfitted_domain(mesh, phi)[0]
+    assert bulge <= 0 and inverted == 0
+    assert all(D0[i] == D1[i] for i in range(mesh.ne))
+    mesh, _ = eg.smooth(mesh, phi, P0)
+    D2 = unfitted_domain(mesh, phi)[0]
+    assert all(D1[i] == D2[i] for i in range(mesh.ne))
+
+
+def dense_bulge(mesh, phi, n=2001):
+    """Max phi on n equispaced points per face of Gamma_h (D_h = {phi < 0 at all vertices})."""
+    P = mesh.ngmesh.Coordinates()[:, :2]
+    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
+    F = eg._gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1))
+    s = np.linspace(0, 1, n)[None, :, None]
+    X = P[F[:, 0]][:, None] + s * (P[F[:, 1]] - P[F[:, 0]])[:, None]
+    return float(np.max(phi(X[..., 0], X[..., 1])))
+
+
+@pytest.mark.parametrize("h", [0.1, 0.05, 0.025])
 @pytest.mark.parametrize("case", ["disk", "kidney"])
 def test_snap_smooth_tuck_acceptance(case, h):
     """Structured grids, tsclosest:10: no inverted element, min angle over D_h >= 30 degrees,
-    Gamma_h inside Omega (max phi on its faces <= 0) and its vertices on Gamma up to the inward
+    Gamma_h inside Omega (max phi on its faces <= 0, also on 2001 points per face) and its vertices on Gamma up to the inward
     shift, except the tucked ones and those of refused cut edges."""
     mesh, phi, D = eg.snapped(case, eg.load_mesh(f"structured:{h}"), "tsclosest:10")
     inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
     assert inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
+    assert dense_bulge(mesh, phi) <= 0  # 17 samples per face missed +2.8e-6 on kidney h = 0.1
     refused = eg.snap_closest(eg.load_mesh(f"structured:{h}"), phi)[2]
     assert len(mesh.refused_edges) == refused  # the exempt set is what snap and tuck did
     P = mesh.ngmesh.Coordinates()
