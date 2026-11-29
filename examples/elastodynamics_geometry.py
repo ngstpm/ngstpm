@@ -208,6 +208,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
         return T - inside * n / np.linalg.norm(n)
 
     inD = np.array([phi(*X) < 0 for X in P])[tris].all(1)  # unchanged: the signs are kept
+    movable = {v for v in movable if inD[star[v]].any()}  # no element of D_h: never moves
     count = {}
     for t in tris[inD]:
         for i in range(3):
@@ -250,9 +251,15 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
         return out
 
     done = set()
+    moved = np.zeros(len(P), dtype=int)  # the tick of the last move of each vertex
+    seen = np.full(len(P), -1)           # the tick of the last visit
+    tick = 0
     for _ in range(sweeps):
         changed = False
         for v in sorted(movable):
+            if moved[[v, *nbr[v]]].max() <= seen[v]:
+                continue  # its star is as at the last visit, where v did not move
+            seen[v] = tick
             nb = P[sorted(nbr[v])]
             r = np.linalg.norm(nb - P[v], axis=1).mean()
             if v in snapped:  # slide along the tangent of Gamma
@@ -276,6 +283,8 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
                 P[v] = X
                 done.add(v)
                 changed = True
+                tick += 1
+                moved[v] = tick
         if not changed:
             break
     pts = mesh.ngmesh.Points()
