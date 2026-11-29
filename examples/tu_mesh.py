@@ -8,10 +8,11 @@ these factor as a structured grid of nz = 46 axial by nr = 18 radial elements (4
 2 x 93 x 37 = 6882). The grading is read off Fig. 1 (p. 1143), so it is a parameter here:
 ns elements of equal axial length on the stenosis |z| <= L/2, the rest geometrically graded
 towards the inlet and outlet (upstream : downstream elements in the ratio of the two lengths),
-radial sizes geometric with (axis size) / (wall size) = ratio. Quadratic geometry: the
-straight quads of (z, s), s the radial fraction, deformed by the P2 interpolant of
-(0, s (r_wall(z) - 1)) (Tu's isoparametric recipe; MakeStructured2DMesh(secondorder=True)
-segfaults in this NGSolve build).
+radial sizes geometric with (axis size) / (wall size) = ratio; --fig1: the axial vertices
+read off Fig. 1 (FIG1). Geometry: the straight quads of (z, s), s the radial fraction, deformed by
+(0, s (r_wall(z) - 1)), vertices nodally and the rest by Set in P2 (curved wall), or --straight:
+P1, the wall a polygon through the vertices (MakeStructured2DMesh(secondorder=True) segfaults in
+this NGSolve build).
 
 Wall shear (Tu's Appendix, A1-A4): the velocity gradient of the wall elements, L2-projected
 along the wall onto continuous quadratics on the wall edges (unweighted arc length, as A3-A4).
@@ -24,11 +25,17 @@ ns = 8, 12, 26: 24.46 / - / 48.54, 23.10 / - / 44.18, 22.81 / - / 45.58; ratio =
 22.44 / - / 45.54, 22.48 / - / 46.05; D_s = 25, 50 % at Re = 500: 3.61, 11.42 (Tu 3.71,
 12.30). Refined (continuation Re = 100, 150, 200, 300, 400, 500): k = 2, refine 2, 4, 8:
 22.64 / 30.20 / 45.58, 22.69 / 30.19 / 45.44, 22.69 / 30.19 / -; k = 3, 4 at refine 2:
-22.72 / 30.21 / 45.38, 22.70 / 30.18 / 45.39. Reference 22.69 / 30.19 / 45.4; Tu's mesh and
-recovery do not produce Tu's peaks. Lubrication (Re = 0.01, --ns 60 --nz 100 --nr 24):
+22.72 / 30.21 / 45.38, 22.70 / 30.18 / 45.39. Reference 22.69 / 30.19 / 45.4.
+Tu's peaks are reproduced by the polygonal wall (Fable critic, 2026-11-29): --fig1 --straight
+gives 26.07 / 35.22 / 54.36 at 75 %, 12.09 and 3.66 at 50, 25 % (Re = 500), all within 2 % of
+Tu, the peak at the wall vertex z = -0.125 (a re-entrant kink); --fig1 alone 23.82 / 32.37 /
+49.36, --straight alone 24.34 / 32.08 / 47.97. Axis pressure and reattachment unchanged (22.0,
+6.0 / 56.2, -1.4 / 249.3, -99.3 Pa; 5.35 / 9.55 / 22.70). So Tu's peaks are those of a wall
+with kinks: straight-sided wall elements are inferred (Appendix: "isoparametric recipe"), not
+stated. Unit-free n, tau in (A2), (A4) (factor 1 + r'^2) give +8 % at most. Lubrication (Re = 0.01, --ns 60 --nz 100 --nr 24):
 L_s = 8, 16: 8.20, 8.05 (-> r_min^-3 = 8).
 
-    python tu_mesh.py [--ns 18 --ratio 6 --nz 46 --nr 18 --refine 1 --k 2 --Re 100 200 500]
+    python tu_mesh.py [--ns 18 --ratio 6 --nz 46 --nr 18 --refine 1 --k 2 --fig1 --straight --Re 100 200 500]
 """
 import argparse
 from math import cos, pi, sqrt
@@ -49,8 +56,24 @@ def graded(n, length, first):
             hi = q
         else:
             lo = q
+    if first * n >= length:
+        raise ValueError(f"graded: {n} elements of {first:g} already exceed {length:g}")
     s = first * q ** np.arange(n)
     return s * length / s.sum()
+
+
+# Tu's axial vertices near the stenosis, read off Fig. 1 (p. 1143, 300 dpi, edges at 297 px/R; the
+# edges between z = 0 and 0.375 are noisy in the scan): 4 x 0.25 on [-1.25, -0.25], 2 x 0.125,
+# 6 x 0.0625 on [0, 0.375], 8 x 0.125 to 1.375, 0.25; 9 graded elements upstream, the rest downstream.
+FIG1 = np.concatenate([np.linspace(-1.25, -0.25, 5), [-0.125, 0.0], 0.0625 * np.arange(1, 7),
+                       0.375 + 0.125 * np.arange(1, 9), [1.625]])
+
+
+def fig1_nodes(nz, nup=9):
+    f = FIG1
+    up = graded(nup, f[0] - th.Z_IN, f[1] - f[0])[::-1]
+    down = graded(nz - (len(f) - 1) - nup, th.Z_OUT - f[-1], f[-1] - f[-2])
+    return np.concatenate([th.Z_IN + np.concatenate([[0], np.cumsum(up)])[:-1], f, f[-1] + np.cumsum(down)])
 
 
 def axial_nodes(nz, ns, L):
@@ -70,11 +93,13 @@ def radial_nodes(nr, ratio):
     return np.concatenate([[0], np.cumsum(s)]) / s.sum()
 
 
-def tu_mesh(Ds, Ls, nz=46, nr=18, ns=18, ratio=6.0, order=2):
-    """Boundaries axis (r = 0), outlet, wall, inlet; vertices on the cosine wall exactly. The
-    deformation is kept on the mesh (mesh.deformation, so it is not garbage-collected)."""
+def tu_mesh(Ds, Ls, nz=46, nr=18, ns=18, ratio=6.0, order=2, fig1=False):
+    """Boundaries axis (r = 0), outlet, wall, inlet; vertices on the cosine wall exactly (the vertex
+    dofs of the deformation set nodally), the rest of the geometry by Set; order = 1: straight
+    edges. fig1: the axial vertices of Tu's Fig. 1 (only nz = 46). The deformation is kept on
+    the mesh (mesh.deformation, so it is not garbage-collected)."""
     L = Ls if th.SHAPE["Ls"] == "full" else 2 * Ls
-    Z, S = axial_nodes(nz, ns, L), radial_nodes(nr, ratio)
+    Z, S = (fig1_nodes(nz) if fig1 else axial_nodes(nz, ns, L)), radial_nodes(nr, ratio)
     fz = lambda t: float(np.interp(t, np.linspace(0, 1, nz + 1), Z))
     fr = lambda t: float(np.interp(t, np.linspace(0, 1, nr + 1), S))
     ng = MakeStructured2DMesh(quads=True, nx=nz, ny=nr, mapping=lambda a, b: (fz(a), fr(b))).ngmesh
@@ -85,6 +110,10 @@ def tu_mesh(Ds, Ls, nz=46, nr=18, ns=18, ratio=6.0, order=2):
     rw = IfPos(L / 2 - x, IfPos(L / 2 + x, 1 - delta / 2 * (1 + cos(2 * pi * x / L)), 1), 1)
     D = GridFunction(VectorH1(mesh, order=order))
     D.Set(CF((0, y * (rw - 1))))
+    r = th.wall(Ds, Ls)
+    for v in mesh.vertices:
+        X, Y = v.point
+        D.components[1].vec[v.nr] = Y * (r(X) - 1)
     mesh.SetDeformation(D)
     mesh.deformation = D
     return mesh
@@ -115,11 +144,13 @@ def projected_shear(mesh, gfu, zmin=-5.0, zmax=30.0, nq=21):
     return np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
 
 
-def run(Ds, Ls, Res, nz, nr, ns, ratio, refine=1, k=2, log=print):
-    mesh = tu_mesh(Ds, Ls, refine * nz, refine * nr, refine * ns, ratio, order=max(2, k))
+def run(Ds, Ls, Res, nz, nr, ns, ratio, refine=1, k=2, straight=False, fig1=False, log=print):
+    mesh = tu_mesh(Ds, Ls, refine * nz, refine * nr, refine * ns, ratio, order=1 if straight else max(2, k),
+                   fig1=fig1)
     fes = th.spaces(mesh, k)
     nvel = 2 * fes.components[0].ndof
-    log(f"Tu mesh D_s = {Ds:g}: nz {refine * nz}, nr {refine * nr}, ns {refine * ns}, ratio {ratio:g}, k {k}: "
+    log(f"Tu mesh D_s = {Ds:g}: nz {refine * nz}, nr {refine * nr}, ns {refine * ns}, ratio {ratio:g}, k {k}"
+        f"{', straight' if straight else ''}{', Fig. 1 axial' if fig1 else ''}: "
         f"{mesh.ne} quads, {nvel} velocity / {fes.components[2].ndof} pressure dofs (Tu 6882 / 893)")
     rows = []
     for i, Re in enumerate(Res):
@@ -153,5 +184,7 @@ if __name__ == "__main__":
     ap.add_argument("--ratio", type=float, default=6.0)
     ap.add_argument("--refine", type=int, default=1)
     ap.add_argument("--k", type=int, default=2, help="velocity degree (Tu: 2), pressure k - 1")
+    ap.add_argument("--straight", action="store_true", help="straight-sided elements (vertices on the wall)")
+    ap.add_argument("--fig1", action="store_true", help="the axial vertices of Tu's Fig. 1 (nz = 46)")
     a = ap.parse_args()
-    run(a.Ds, a.Ls, sorted(a.Re), a.nz, a.nr, a.ns, a.ratio, a.refine, a.k)
+    run(a.Ds, a.Ls, sorted(a.Re), a.nz, a.nr, a.ns, a.ratio, a.refine, a.k, a.straight, a.fig1)

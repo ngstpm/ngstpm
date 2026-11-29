@@ -53,7 +53,10 @@ the peak tau_w differs. Not explained by Tu's resolution (2026-11-29, tu_mesh.py
 projection gives 22.47, 30.24, 45.97, and 24.5 / 48.5 at Re = 100 / 500 on the coarsest axial
 grading tried (8 elements on the stenosis); none reaches Tu. The normalisation and the D_s
 reading are confirmed by the lubrication limit (Re = 0.01, L_s = 8, 16: peak 8.20, 8.05 ->
-r_min^-3 = 8). The cause of the gap is not identified.
+r_min^-3 = 8). The cause (Fable critic, 2026-11-29): Tu's axial vertices of Fig. 1 with
+straight-sided wall elements give 26.07, 35.22, 54.36 (and 12.09, 3.66 at D_s = 50, 25 %), within
+2 % of Tu, the peak at a wall vertex: Tu's peaks are those of a polygonal wall with kinks, the
+flow otherwise unchanged (tu_mesh.py --fig1 --straight).
 
     python axisymmetric_ns.py [--Ds 0.75 --Ls 2.5 --Re 100 200 500 --k 2 --h 0.25 --hnear 0.05]
 """
