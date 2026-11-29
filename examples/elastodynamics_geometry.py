@@ -198,7 +198,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     candidate is the projection onto Gamma (then back into Omega by the larger of inside and the
     vertex's distance to Gamma, so that a tucked vertex stays tucked) of the step towards the
     centroid, so that two snapped vertices bunched together spread out; a slide may not push a
-    face of Gamma_h further outside Omega than before smoothing (on concave parts of Gamma a longer
+    face of Gamma_h further outside Omega than before smoothing (nor may any other vertex of Gamma_h) (on concave parts of Gamma a longer
     chord bulges out, and a bulging face drove a growing mode on the structured kidney). Besides the centroid
     steps, a pattern search is tried: the fractions `pattern` of the mean neighbour distance
     along the tangent of Gamma (snapped vertices) or in 8 directions (the others). Gauss-Seidel sweeps
@@ -236,11 +236,11 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     S = np.linspace(0, 1, 17)[None, None, :, None]  # as tuck and check
     Y = P[G[:, 0]][:, None] + S[0] * (P[G[:, 1]] - P[G[:, 0]])[:, None]
     capG = np.maximum(0.0, np.asarray(phi(Y[..., 0], Y[..., 1])).max(1))  # bulge after the snap
-    faces = {v: np.flatnonzero((G == v).any(1)) for v in snapped}  # rows of G at v
+    faces = {v: np.flatnonzero((G == v).any(1)) for v in movable}  # rows of G at v
 
     def worst_all(v, X):
         """worst(v, X[k]) for every row of X (K, 2): the min angle over the elements of D_h in
-        the star of v moved to X[k], -1 if an element inverts or (snapped v) a face bulges."""
+        the star of v moved to X[k], -1 if an element inverts or a face of Gamma_h at v bulges."""
         st = star(v)
         T = tris[st]
         C = np.broadcast_to(P[T], (len(X), *T.shape, 2)).copy()  # (K, T, 3, 2)
@@ -256,7 +256,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
         ang = np.min(ang, axis=0)[:, inD[st]]
         out = ang.min(1) if ang.shape[1] else np.full(len(X), 90.0)
         out[~(sgn[st] * area > 0).all(1)] = -1.0
-        if v in snapped and len(faces[v]):
+        if len(faces[v]):
             E = G[faces[v]]  # (F, 2)
             A = np.broadcast_to(P[E[:, 0]], (len(X), len(E), 2)).copy()
             B = np.broadcast_to(P[E[:, 1]], (len(X), len(E), 2)).copy()
@@ -307,12 +307,12 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     return Mesh(mesh.ngmesh.Copy()), len(done)  # a fresh copy: no stale point-search tree
 
 
-def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17):
+def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17, inside=1e-8):
     """Pull Gamma_h inside Omega: on a concave part of Gamma the chord between two vertices on
     Gamma lies outside Omega, and a face of Gamma_h outside Omega carried a real generator
     eigenvalue (structured kidney h = 0.1, k = 3: lambda 426, all energy on that element, with
-    R = 0.18). Both endpoints of a face with max phi = b > 0 on it move factor * b inward along
-    grad phi, for up to `rounds` rounds, until no face of Gamma_h has phi > 0. Signs of phi only
+    R = 0.18). Both endpoints of a face with max phi = b > 0 on it move factor * b + inside inward
+    along grad phi (inside: so that a face at b ~ roundoff does not outlast the rounds), for up to `rounds` rounds, until no face of Gamma_h has phi > 0. Signs of phi only
     decrease, so D_h is unchanged. D: D_h (a BitArray); None takes D_h = {phi < 0 at all
     vertices}. The mesh is modified in place; returns (the new Mesh, the max phi on Gamma_h
     after, the number of moved vertices, the number of inverted elements)."""
@@ -334,7 +334,7 @@ def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17):
         m = bulge()
         need = np.zeros(len(P))
         for j in (0, 1):
-            np.maximum.at(need, F[m > 0, j], factor * m[m > 0])
+            np.maximum.at(need, F[m > 0, j], factor * m[m > 0] + inside)
         V = np.flatnonzero(need > 0)
         if not len(V):
             break
