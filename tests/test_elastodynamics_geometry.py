@@ -113,3 +113,10 @@ def test_snap_smooth_tuck_acceptance(case, h):
     mesh, phi, D = eg.snapped(case, eg.load_mesh(f"structured:{h}"), "tsclosest:10")
     inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
     assert inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
+    refused = eg.snap_closest(eg.load_mesh(f"structured:{h}"), phi)[2]
+    assert len(mesh.refused_edges) == refused  # the exempt set is what snap and tuck did
+    P = mesh.ngmesh.Coordinates()
+    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
+    V = np.unique(eg._gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)))
+    off = V[np.abs(phi(P[V, 0], P[V, 1])) > 1e-7]
+    assert set(off.tolist()) <= set(mesh.off_gamma)

@@ -139,7 +139,8 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
     edge is tried. Vertices with |phi| <= inside (exactly on Gamma, e.g. lattice points of a
     circle on a structured grid) are shifted inside as well. D_h of the new mesh (all vertices with phi < 0) then has every vertex of
     Gamma_h on Gamma up to inside, unless a move was refused. The mesh is modified in place;
-    returns (the new Mesh, number of snapped vertices, number refused)."""
+    returns (the new Mesh, number of snapped vertices, number refused); the new Mesh carries
+    the refused cut edges (vertex pairs) as refused_edges."""
     P0, tris = _arrays(mesh)
     area0, ang0 = _quality(P0, tris)
     sgn = np.sign(area0)
@@ -158,7 +159,7 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
         dist[v] = np.linalg.norm(g)
     choice = {e: min(e, key=dist.get) for e in cut}
     tried = {e: {choice[e]} for e in cut}
-    refused = 0
+    refused = []
     for _ in range(rounds):
         moved = set(choice.values()) | on
         P = P0.copy()
@@ -181,13 +182,15 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
                     choice[e] = other
                 else:
                     choice[e] = None
-                    refused += 1
+                    refused.append(e)
         choice = {e: v for e, v in choice.items() if v is not None}
         tried = {e: tried[e] for e in choice}
     C = mesh.ngmesh.Coordinates()
     for v in set(choice.values()) | on:
         C[v] = target[v]
-    return Mesh(mesh.ngmesh), len(set(choice.values()) | on), refused
+    new = Mesh(mesh.ngmesh)
+    new.refused_edges = refused
+    return new, len(set(choice.values()) | on), len(refused)
 
 
 def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0.3, 0.1, 0.03),
@@ -422,13 +425,6 @@ def _gamma_h_faces(tris, inD):
     return e[c == 1]
 
 
-def _gamma_h_vertices(mesh, phi):
-    """The vertices of Gamma_h for D_h = {phi < 0 at all vertices}."""
-    P = mesh.ngmesh.Coordinates()
-    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
-    return np.unique(_gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)))
-
-
 def _grad_np(phi, X, d=1e-7):
     return [(phi(X[0] + d, X[1]) - phi(X[0] - d, X[1])) / (2 * d),
             (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)]
@@ -489,8 +485,8 @@ def snapped(case, mesh, variant):
         P0 = mesh.ngmesh.Coordinates().copy()
         mesh, n, refused = snap_closest(mesh, phi, float(c) if c else 10.0)
         print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
-        V, P1 = _gamma_h_vertices(mesh, phi), mesh.ngmesh.Coordinates()
-        off = set(V[np.abs(phi(P1[V, 0], P1[V, 1])) > 1e-6])  # the vertices of refused cut edges
+        refused_edges = mesh.refused_edges
+        off = {v for e in refused_edges for v in e}  # the vertices of refused cut edges
         if name in ("tclosest", "tsclosest"):
             P1 = mesh.ngmesh.Coordinates().copy()
             mesh, b, m, inv = tuck(mesh, phi)
@@ -502,6 +498,7 @@ def snapped(case, mesh, variant):
             mesh, m = smooth(mesh, phi, P0)
             print(f"smooth: {m} vertices moved", flush=True)
         mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)
+        mesh.refused_edges = refused_edges
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
         return (mesh, *domain(case, mesh, variant))
