@@ -10,6 +10,8 @@ quasi-normal paths leave far off the face normal and end about one element heigh
 probe(): the largest growth rate log|mu|/dt of one step (dt = 0.01) via ARPACK on the Cayley
 map of elastodynamics_spectrum.py, for a given D_h.
 """
+import warnings
+
 import numpy as np
 from ngsolve import BitArray
 
@@ -308,11 +310,15 @@ def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17, inside=1e-8):
     """Pull Gamma_h inside Omega: on a concave part of Gamma the chord between two vertices on
     Gamma lies outside Omega, and a face of Gamma_h outside Omega carried a real generator
     eigenvalue (structured kidney h = 0.1, k = 3: lambda 426, all energy on that element, with
-    R = 0.18). Both endpoints of a face with max phi = b > 0 on it move factor * b + inside inward
-    along grad phi (inside: so that a face at b ~ roundoff does not outlast the rounds), for up to `rounds` rounds, until no face of Gamma_h has phi > 0. Signs of phi only
-    decrease, so D_h is unchanged. D: D_h (a BitArray); None takes D_h = {phi < 0 at all
-    vertices}. The mesh is modified in place; returns (the new Mesh, the max phi on Gamma_h
-    after, the number of moved vertices, the number of inverted elements)."""
+    R = 0.18). Both endpoints of a face with max phi = b > 0 on it move the distance
+    (factor * b + inside) / |grad phi| inward along grad phi (phi is not a distance: on the
+    kidney |grad phi| runs from 0.45 to 3.4 on Gamma; inside: so that a face at b ~ roundoff
+    does not outlast the rounds), for up to `rounds` rounds, until no face of Gamma_h has
+    phi > 0. A move that would invert an element or change the sign of phi at the vertex is
+    undone, so no element inverts and D_h is unchanged. Warns if Gamma_h is still outside Omega
+    after the rounds. D: D_h (a BitArray); None takes D_h = {phi < 0 at all vertices}. The mesh
+    is modified in place; returns (the new Mesh, the max phi on Gamma_h after, the number of
+    moved vertices, the number of inverted elements)."""
     P, tris = _arrays(mesh)
     if D is None:
         F = _gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1))
@@ -335,11 +341,26 @@ def tuck(mesh, phi, D=None, factor=1.5, rounds=5, npts=17, inside=1e-8):
             break
         x, y, d = P[V, 0], P[V, 1], 1e-7  # grad phi as _grad_np
         n = np.column_stack(((phi(x + d, y) - phi(x - d, y)) / (2 * d), (phi(x, y + d) - phi(x, y - d)) / (2 * d)))
-        P[V] = P[V] - need[V, None] * n / np.linalg.norm(n, axis=1)[:, None]
+        Q = P.copy()
+        Q[V] = P[V] - need[V, None] * n / (n * n).sum(1)[:, None]  # (need / |n|) n / |n|
+        while len(V):  # undo the moves that invert an element or change a sign of phi
+            bad = np.intersect1d(tris[sgn * _quality(Q, tris)[0] <= 0].ravel(), V)
+            flip = V[np.sign(phi(Q[V, 0], Q[V, 1])) != np.sign(phi(P[V, 0], P[V, 1]))]
+            bad = np.union1d(bad, flip)
+            if not len(bad):
+                break
+            Q[bad] = P[bad]
+            V = np.setdiff1d(V, bad)
+        if not len(V):
+            break
+        P = Q
         moved[V] = True
+    b = float(bulge().max())
+    if b > 0:
+        warnings.warn(f"tuck: Gamma_h is outside Omega after {rounds} rounds (max phi {b:.1e})")
     inverted = int((sgn * _quality(P, tris)[0] <= 0).sum())
     mesh.ngmesh.Coordinates()[:] = P
-    return Mesh(mesh.ngmesh.Copy()), float(bulge().max()), int(moved.sum()), inverted
+    return Mesh(mesh.ngmesh.Copy()), b, int(moved.sum()), inverted
 
 
 def check(mesh, phi, exempt=(), npts=17):
@@ -474,6 +495,8 @@ def snapped(case, mesh, variant):
             P1 = mesh.ngmesh.Coordinates().copy()
             mesh, b, m, inv = tuck(mesh, phi)
             print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
+            if b > 0 or inv:
+                raise RuntimeError(f"tuck left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
             off |= set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)))
         if name in ("sclosest", "tsclosest"):
             mesh, m = smooth(mesh, phi, P0)
