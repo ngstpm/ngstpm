@@ -134,7 +134,7 @@ def run(Ds, Ls, Res, nz, nr, ns, ratio, refine=1, k=2, log=print):
         pa = th.axis_pressure(mesh, gfu, [-5.0, 5.0], Re)
         ref = th.TU_PEAK.get((round(Ds, 2), Re))
         ip, js = int(np.argmax(tp)), int(np.argmax(ts))
-        rows.append(dict(Re=Re, proj=tp[ip], point=ts[js], ref=ref))
+        rows.append(dict(Re=Re, proj=tp[ip], point=ts[js], ref=ref, z=zp, tau=tp))
         log(f"  Re = {Re:g}: peak projected {tp[ip]:.3f} at Z = {zp[ip]:.3f}, pointwise {ts[js]:.3f}"
             + (f" (Tu {ref})" if ref else "")
             + f"; recirculation {'none' if rec is None else f'[{rec[0]:.2f}, {rec[1]:.2f}]'}"
