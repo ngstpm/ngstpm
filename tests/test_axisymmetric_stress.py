@@ -84,3 +84,46 @@ def test_picard():
         E.append(errors(mesh, gfu, k)[0])
     assert log2(E[0] / E[1]) > k + 1 - 0.25, E
     assert its < 30
+
+
+def curved_top(n):
+    """The interpolating mesh of the box under r = 0.9 + 0.1 cos(pi z), 0 < z < 1: the wall is
+    the polygon through n + 1 points of it (gap O(h^2)); its level set."""
+    import numpy as np
+    from netgen.geom2d import SplineGeometry
+    from ngsolve import Mesh
+    geo = SplineGeometry()
+    pts = [geo.AppendPoint(0, 0), geo.AppendPoint(1, 0)]
+    pts += [geo.AppendPoint(z, 0.9 + 0.1 * np.cos(np.pi * z)) for z in np.linspace(1, 0, n + 1)]
+    geo.Append(["line", pts[0], pts[1]], bc="axis")
+    geo.Append(["line", pts[1], pts[2]], bc="outlet")
+    for i in range(2, len(pts) - 1):
+        geo.Append(["line", pts[i], pts[i + 1]], bc="wall")
+    geo.Append(["line", pts[-1], pts[0]], bc="inlet")
+    return Mesh(geo.GenerateMesh(maxh=1 / n)), lambda X, Y: Y - (0.9 + 0.1 * cos(pi * X))
+
+
+def wall_velocity(X, Y):
+    """u of exact() at (X, Y)."""
+    return CF((sin(pi * X) * (2 + 4 * Y * Y), -pi * cos(pi * X) * Y * (1 + Y * Y)))
+
+
+@pytest.mark.parametrize("picard", [False, True])
+def test_interpolating_tpm_rates(picard):
+    """Interpolating TPM (vertical paths to the curved wall), k = 2: every field at h^3.
+    Observed (n = 8 -> 16) Stokes u, sigma, s, gamma, p 3.14, 3.18, 3.19, 2.91, 3.23 (k = 1:
+    2.09-2.25; k = 3: 4.36-4.58); Picard 3.35, 3.28, 3.40, 3.10, 3.39. Without the transfer
+    (u(xbar) imposed at x) k = 2 drops to 2.00, 1.83, 1.89, 1.72, 1.88."""
+    from ngstpm import transfer_paths
+    k = 2
+    u, _, _, _, _, f, conv, gN = exact()
+
+    def solve(n):
+        mesh, phi = curved_top(n)
+        path = transfer_paths(mesh, phi, kind="vertical", order=k + 4, facets=mesh.Boundaries("wall"))
+        if picard:
+            return mesh, ax.picard(mesh, k, MU, f, u, gN, path=path, gw=wall_velocity, log=lambda *a: None)[0]
+        return mesh, ax.oseen(mesh, k, MU, f - conv, u, gN, path=path, gw=wall_velocity)
+    E = [errors(*solve(n), k) for n in (8, 16)]
+    r = [log2(E[0][i] / E[1][i]) for i in range(5)]
+    assert min(r) > k + 1 - 0.35, (r, E)

@@ -48,6 +48,7 @@ from ngsolve import *
 
 import axisymmetric_ns as th
 from elasticity import free_dofs, skew, solve_linear_system, spaces as el_spaces, stress
+from ngstpm import boundary_ds
 from oseen_stress import stabilization
 
 R = y                                   # the weight
@@ -93,11 +94,17 @@ def convection(lhs, trial, test, q, skip):
     lhs += (q * n) * uhat * (v - (1 - skip) * muh) * dx(element_boundary=True, bonus_intorder=2)
 
 
-def oseen(mesh, order, mu, f, g, gN, q=None, S=None, dirichlet="inlet|wall", factor=None):
+def oseen(mesh, order, mu, f, g, gN, q=None, S=None, dirichlet="inlet|wall", factor=None, path=None, gw=None):
     """One solve: Stokes if q is None. g on the faces of dirichlet, gN (vector CF) on "outlet"
     (zero if None), the axis faces inert. S: the stabilisation constant (default mu).
+    path: a TransferPath from the "wall" faces (interpolating TPM, note Section 4.4): the wall
+    leaves dirichlet and its trace row is the transferred condition, weighted by r,
+        < uhat + int_x^xbar (A_m(sigma, s) + S(gamma)) e dl, mu >_r = < gw(xbar), mu >_r,
+    gw(X, Y): the wall velocity (a callable; None: zero).
     Returns gfu (the components of spaces) and the component GridFunctions."""
     S = mu if S is None else S
+    if path is not None:
+        dirichlet = "|".join(b for b in dirichlet.split("|") if b != "wall")
     fes, top = spaces(mesh, order, dirichlet + "|axis")
     trial, test = fes.TnT()
     lhs = BilinearForm(fes, condense=True)
@@ -107,7 +114,17 @@ def oseen(mesh, order, mu, f, g, gN, q=None, S=None, dirichlet="inlet|wall", fac
     skip.Set(1, definedon=mesh.Boundaries(".*"))
     if q is not None:
         convection(lhs, trial, test, q, skip)
-    lhs += sigmahat_n * test[5] * R * dx(element_boundary=True, bonus_intorder=2)
+    flux = 1
+    if path is not None:                             # no flux row on the wall: the transfer row instead
+        wall = GridFunction(FacetFESpace(mesh, order=0))
+        wall.Set(1, definedon=mesh.Boundaries("wall"))
+        flux = 1 - wall
+        sigma, s, gam = stress(trial[0], trial[1]), trial[8], trial[4]
+        dB = boundary_ds(mesh, facets=mesh.Boundaries("wall"), bonus_intorder=max(6, 2 * order))
+        lhs += trial[5].Transfer(path, gradient=compliance3(sigma, s, mu)[0] + skew(gam)) * test[5] * R * dB
+        if gw is not None:
+            rhs += gw(*path.target) * test[5] * R * dB
+    lhs += flux * sigmahat_n * test[5] * R * dx(element_boundary=True, bonus_intorder=2)
     if gN is not None:
         rhs += gN * test[5] * R * ds("outlet", skeleton=True, bonus_intorder=2)
     gfu = GridFunction(fes)
@@ -159,16 +176,16 @@ def postprocess_q(mesh, order, mu, gfu):
     return q
 
 
-def picard(mesh, order, mu, f, g, gN=None, tol=1e-8, maxit=50, log=print, gfu=None):
+def picard(mesh, order, mu, f, g, gN=None, tol=1e-8, maxit=50, log=print, gfu=None, path=None, gw=None):
     """Picard from Stokes (or from gfu): steps until |u^n - u^(n-1)|_r / |u^(n-1)|_r < tol.
-    Returns gfu, the number of solves and the last q**."""
+    path, gw: as in oseen (interpolating TPM). Returns gfu, the number of solves and the last q**."""
     q, S = None, None
     if gfu is not None:
         q = postprocess_q(mesh, order, mu, gfu)
         S = stabilization(mesh, fields(gfu)[2], mu, order)
     prev = None if gfu is None else fields(gfu)[2]
     for it in range(1, maxit + 1):
-        gfu = oseen(mesh, order, mu, f, g, gN, q, S)
+        gfu = oseen(mesh, order, mu, f, g, gN, q, S, path=path, gw=gw)
         u = fields(gfu)[2]
         inc = None
         if prev is not None:
