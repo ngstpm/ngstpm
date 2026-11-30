@@ -84,14 +84,20 @@ def two_domain_mesh(h, R):
     return mesh, DF, ~DF, W
 
 
-def setup(h, order, dt, R, mat=hd.MATERIAL, full=False, solver="superlu"):
-    """The FSITransient run at rest; run.R, run.h, run.D (= D_F) for stenosis_ns.wall_shear."""
+def setup(h, order, dt, R, mat=hd.MATERIAL, full=False, solver="superlu", tau_F=TAU_F, tau_I=None):
+    """The FSITransient run at rest; run.R, run.h, run.D (= D_F) for stenosis_ns.wall_shear.
+    tau_I: the fluid tau on the interface faces only (MATLAB fluid_tau_interface; tupuls_R0p10_f3
+    has tau_F 858.14, tau_I 72.43), through a P0 facet indicator of "interface"."""
     mesh, DF, DS, W = two_domain_mesh(h, R)
+    if tau_I is not None:
+        ind = GridFunction(FacetFESpace(mesh, order=0))
+        ind.Set(1, definedon=mesh.Boundaries("interface"))
+        tau_F = tau_F + (tau_I - tau_F) * ind
     zero = CF((0, 0))
     gD = CF((w0_cf() * (1 - (y / sn.HALF) ** 2), 0))
     g = lambda X, Y: CF((X - X, Y - Y))                           # u_F - eta' = 0 at xbar
     run = FSITransient(mesh, order, sc.stenosis_phi(R), DF, DS, mat, zero, zero, g, None,
-                       (TABLE_F, gD, None), (hd.TABLE_S, zero, None), dt, tau=(TAU_F, 1.0 / mat["mu_S"]),
+                       (TABLE_F, gD, None), (hd.TABLE_S, zero, None), dt, tau=(tau_F, 1.0 / mat["mu_S"]),
                        full=full, solver=solver, kind="vertical", convection=True)
     run.R, run.h, run.D, run.polyline = R, h, DF, W
     return run
@@ -103,14 +109,15 @@ def profiles(run):
     return dict(sc.profiles(run), wss=(X, tau))
 
 
-def march(h, order, dt, nsteps, R, every, log=print, full=False, checkpoint=None):
+def march(h, order, dt, nsteps, R, every, log=print, full=False, checkpoint=None, tau_F=TAU_F, tau_I=None):
     """checkpoint(run, norms, snaps, status): called after each snapshot (writes the partial
     result, so a run stopped by its wall-time limit keeps what it reached)."""
     t0 = clock.time()
-    run = setup(h, order, dt, R, full=full)
+    run = setup(h, order, dt, R, full=full, tau_F=tau_F, tau_I=tau_I)
     log(f"interpolating FSI: h = {h}, k = {order}, R = {R}, dt = {dt}, {nsteps} steps; fluid {run.DF.NumSet()}, "
         f"wall {run.DS.NumSet()} elements, {len(run.polyline)} interface points; ndof {run.fes.ndof}; tau_F "
-        f"{TAU_F:.4g}; setup {clock.time() - t0:.1f} s, RSS {rss_mb():.0f} MB", flush=True)
+        f"{tau_F:.4g}, interface {tau_I}; full {full}; setup {clock.time() - t0:.1f} s, RSS {rss_mb():.0f} MB",
+        flush=True)
     norms, snaps, states = [], {}, {}
     run.states = states                                  # saved by save(), checkpoints included
 
@@ -163,12 +170,14 @@ if __name__ == "__main__":
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--every", type=int, default=50, help="profiles every so many steps")
     p.add_argument("--transfer", choices=("pk", "full"), default="pk")
+    p.add_argument("--tau-F", type=float, default=TAU_F, help="fluid tau (MATLAB fluid_tau)")
+    p.add_argument("--tau-I", type=float, help="fluid tau on the interface faces (MATLAB fluid_tau_interface)")
     p.add_argument("--out", help="PATH.npz")
     a = p.parse_args()
     params = dict(driver="stenosis_fsi_interpolating", h=a.h, k=a.k, R=a.R, dt=a.dt, steps=a.steps,
-                  transfer=a.transfer, tau_F=TAU_F)
+                  transfer=a.transfer, tau_F=a.tau_F, tau_I=a.tau_I)
     ckpt = None if not a.out else lambda r, n, s, st: save(a.out, r, n, s, st, params)
     run, norms, snaps, status = march(a.h, a.k, a.dt, a.steps, a.R, a.every, full=a.transfer == "full",
-                                      checkpoint=ckpt)
+                                      checkpoint=ckpt, tau_F=a.tau_F, tau_I=a.tau_I)
     if a.out:
         save(a.out, run, norms, snaps, status, params)
