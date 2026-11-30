@@ -309,13 +309,14 @@ def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8, min_angle=None):
         n = np.column_stack(((phi(x + d, y) - phi(x - d, y)) / (2 * d), (phi(x, y + d) - phi(x, y - d)) / (2 * d)))
         Q = P.copy()
         Q[V] = P[V] - need[V, None] * n / (n * n).sum(1)[:, None]  # (need / |n|) n / |n|
-        floor = np.minimum(min_angle, _quality(P, tris)[1]) - 1e-12 if min_angle is not None else None
+        S = np.flatnonzero(np.isin(tris, V).any(1))  # the elements touching V: no other changes
+        floor = np.minimum(min_angle, _quality(P, tris[S])[1]) - 1e-12 if min_angle is not None else None
         while len(V):  # undo the moves that invert an element, spoil an angle of D_h, or change a sign
-            area, ang = _quality(Q, tris)
-            spoilt = sgn * area <= 0
+            area, ang = _quality(Q, tris[S])
+            spoilt = sgn[S] * area <= 0
             if floor is not None:
-                spoilt |= inD & (ang < floor)
-            bad = np.intersect1d(tris[spoilt].ravel(), V)
+                spoilt |= inD[S] & (ang < floor)
+            bad = np.intersect1d(tris[S][spoilt].ravel(), V)
             flip = V[np.sign(phi(Q[V, 0], Q[V, 1])) != np.sign(phi(P[V, 0], P[V, 1]))]
             bad = np.union1d(bad, flip)
             if not len(bad):
