@@ -114,6 +114,7 @@ from elasticity import compliance, free_dofs, skew, solve_linear_system, stress
 from elasticity_tpm import gamma_ds
 from navier_stokes_stress import MAXIT, TOL, picard
 from ngstpm import SideEval, boundary_facets, interior_ds, restrict, transfer_paths
+import stenosis_comparison as sc
 from stenosis_comparison import carve, stenosis_phi
 
 L, HALF = 6.0, 0.5
@@ -146,8 +147,9 @@ DRIVES = {"max": W0_MAX, "mean": W0_MEAN}
 
 def wall(R):
     """s(x) and s'(x) (numpy) of Sigma."""
-    return (lambda X: 0.5 - R * np.exp(-4 * (X - 3) ** 2),
-            lambda X: 8 * R * (X - 3) * np.exp(-4 * (X - 3) ** 2))
+    a = sc.A                                               # 4 unless a driver sets it
+    return (lambda X: 0.5 - R * np.exp(-a * (X - 3) ** 2),
+            lambda X: 2 * a * R * (X - 3) * np.exp(-a * (X - 3) ** 2))
 
 
 def fitted_mesh(h, R, order):

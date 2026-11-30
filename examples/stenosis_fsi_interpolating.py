@@ -183,12 +183,14 @@ if __name__ == "__main__":
     p.add_argument("--every", type=int, default=50, help="profiles every so many steps")
     p.add_argument("--transfer", choices=("pk", "full"), default="pk")
     p.add_argument("--family", choices=("interpolating", "carved"), default="interpolating")
+    p.add_argument("--width", type=float, default=0.5, help="Sigma: 0.5 - R exp(-((x - 3)/width)^2); MATLAB pulsatile 0.375")
     p.add_argument("--tau-F", type=float, default=TAU_F, help="fluid tau (MATLAB fluid_tau)")
     p.add_argument("--tau-I", type=float, help="fluid tau on the interface faces (MATLAB fluid_tau_interface)")
     p.add_argument("--out", help="PATH.npz")
     a = p.parse_args()
+    sc.A = 1 / a.width ** 2
     params = dict(driver="stenosis_fsi_interpolating", h=a.h, k=a.k, R=a.R, dt=a.dt, steps=a.steps,
-                  transfer=a.transfer, tau_F=a.tau_F, tau_I=a.tau_I, family=a.family)
+                  transfer=a.transfer, tau_F=a.tau_F, tau_I=a.tau_I, family=a.family, width=a.width)
     ckpt = None if not a.out else lambda r, n, s, st: save(a.out, r, n, s, st, params)
     run, norms, snaps, status = march(a.h, a.k, a.dt, a.steps, a.R, a.every, full=a.transfer == "full",
                                       checkpoint=ckpt, tau_F=a.tau_F, tau_I=a.tau_I, family=a.family)
