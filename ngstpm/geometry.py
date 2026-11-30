@@ -116,7 +116,10 @@ def _vertex_values(mesh, phi):
         return phi.signed_distance(np.array([v.point for v in mesh.vertices]))
     p = phi(*(x, y, z)[:mesh.dim])
     X = mesh.ngmesh.Coordinates()
-    if len(X) != mesh.nv:  # points that are no vertices (second-order mesh): one by one
+    # one call is bitwise equal to the loop only on first-order triangle meshes and for a phi
+    # without a GridFunction (otherwise the point search may pick another element): one by one
+    if len(X) != mesh.nv or mesh.dim != 2 or not (mesh.ngmesh.Elements2D().NumPy()["np"] == 3).all() \
+            or isinstance(p, GridFunction) or "gridfunction" in str(p).lower():
         return [p(mesh(*v.point)) for v in mesh.vertices]
     return list(np.asarray(p(mesh(*X[:, :mesh.dim].T))).reshape(-1))  # the vertices in one call
 
@@ -269,9 +272,12 @@ def _facet_indicator(mesh, facets):
     F0 = FacetFESpace(mesh, order=0)
     ind = GridFunction(F0)
     n = mesh.nfacet
-    assert F0.ndof == n and all(F0.GetDofNrs(NodeId(FACET, i)) == (i,) for i in {0, n // 2, n - 1}), \
-        "FacetFESpace(order=0): dof number != facet number"
-    ind.vec.FV().NumPy()[:] = np.fromiter((facets[i] for i in range(n)), dtype=bool, count=n)
+    if F0.ndof == n and all(F0.GetDofNrs(NodeId(FACET, i)) == (i,) for i in {0, n // 2, n - 1}):
+        ind.vec.FV().NumPy()[:] = np.fromiter((facets[i] for i in range(n)), dtype=bool, count=n)
+        return ind
+    for f in mesh.facets:  # dof number != facet number (e.g. a refined mesh): facet by facet
+        for d in F0.GetDofNrs(f):
+            ind.vec[d] = 1.0 if facets[f.nr] else 0.0
     return ind
 
 
