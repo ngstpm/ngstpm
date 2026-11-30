@@ -194,3 +194,21 @@ def test_mesh_snapping_retries_refused_edges(case, h):
     assert inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
     if case == "disk":
         assert every < 1e-7
+
+
+def test_tuck_angle_guard_binds():
+    """With a guard that binds (89 degrees on the snapped structured kidney h = 0.1), no element
+    of D_h ends below min(89, its angle before the tuck); D_h is unchanged and nothing inverts."""
+    phi = EXAMPLES[es.CASES["kidney"]]
+    mesh, _, _ = eg.snap_closest(eg.load_mesh("structured:0.1"), phi)
+    P0, tris = eg._arrays(mesh)
+    inD = (np.asarray(phi(P0[:, 0], P0[:, 1])) < 0)[tris].all(1)
+    ang0 = eg._quality(P0, tris)[1]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the bulge may survive such a guard
+        mesh, _, moved, inverted = eg.tuck(mesh, phi, min_angle=89.0)
+    P = mesh.ngmesh.Coordinates()
+    assert inverted == 0 and moved < 8  # unguarded, 8 vertices move here
+    assert ((np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1) == inD).all()
+    ang = eg._quality(P, tris)[1]
+    assert (ang[inD] >= np.minimum(89.0, ang0[inD]) - 1e-9).all()

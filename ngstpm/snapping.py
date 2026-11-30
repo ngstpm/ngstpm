@@ -253,7 +253,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     return Mesh(mesh.ngmesh.Copy()), len(done)  # a fresh copy: no stale point-search tree
 
 
-def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
+def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8, min_angle=None):
     """Pull Gamma_h inside Omega: on a concave part of Gamma the chord between two vertices on
     Gamma lies outside Omega, and a face of Gamma_h outside Omega carried a real generator
     eigenvalue (structured kidney h = 0.1, k = 3: lambda 426, all energy on that element, with
@@ -262,12 +262,15 @@ def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
     kidney |grad phi| runs from 0.45 to 3.4 on Gamma; inside: so that a face at b ~ roundoff
     does not outlast the rounds), for up to `rounds` rounds, until no face of Gamma_h has
     phi > 0. A move that would invert an element or change the sign of phi at the vertex is
-    undone, so no element inverts and D_h is unchanged. Warns if Gamma_h is still outside Omega
+    undone, so no element inverts and D_h is unchanged; with min_angle (degrees), so is a move
+    that would bring an element of D_h below min(min_angle, its angle before the round). Warns
+    if Gamma_h is still outside Omega
     after the rounds. D_h = {phi < 0 at all vertices}. The mesh is modified in place; returns
     (the new Mesh, the max phi on Gamma_h after, the number of moved vertices, the number of
     inverted elements)."""
     P, tris = _arrays(mesh)
-    F = _gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1))
+    inD = (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1)  # unchanged: the signs are kept
+    F = _gamma_h_faces(tris, inD)
     sgn = np.sign(_quality(P, tris)[0])
 
     def bulge():  # max phi on each face of Gamma_h
@@ -286,8 +289,13 @@ def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
         n = np.column_stack(((phi(x + d, y) - phi(x - d, y)) / (2 * d), (phi(x, y + d) - phi(x, y - d)) / (2 * d)))
         Q = P.copy()
         Q[V] = P[V] - need[V, None] * n / (n * n).sum(1)[:, None]  # (need / |n|) n / |n|
-        while len(V):  # undo the moves that invert an element or change a sign of phi
-            bad = np.intersect1d(tris[sgn * _quality(Q, tris)[0] <= 0].ravel(), V)
+        floor = np.minimum(min_angle, _quality(P, tris)[1]) - 1e-12 if min_angle is not None else None
+        while len(V):  # undo the moves that invert an element, spoil an angle of D_h, or change a sign
+            area, ang = _quality(Q, tris)
+            spoilt = sgn * area <= 0
+            if floor is not None:
+                spoilt |= inD & (ang < floor)
+            bad = np.intersect1d(tris[spoilt].ravel(), V)
             flip = V[np.sign(phi(Q[V, 0], Q[V, 1])) != np.sign(phi(P[V, 0], P[V, 1]))]
             bad = np.union1d(bad, flip)
             if not len(bad):
@@ -457,7 +465,7 @@ def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
 
     def tuck_step(mesh):
         P1 = mesh.ngmesh.Coordinates().copy()
-        mesh, b, m, inv = tuck(mesh, phi)
+        mesh, b, m, inv = tuck(mesh, phi, min_angle=min_angle)
         print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
         if b > 0 or inv:
             raise RuntimeError(f"tuck left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
