@@ -25,7 +25,13 @@ Recorded: ||U|| after every step, and at the snapshot steps the axis flow and pr
 (stenosis_comparison.wall_profile) and the wall shear on Sigma (stenosis_ns.wall_shear, fluid
 side: the path ends of the interface faces).
 
+--family carved runs the same march on the carved combo grid (stenosis_comparison.carve), not in
+the paper. Observed (h = 0.05, k = 2, --transfer full --tau-F 858.14 --tau-I 72.43, 4 steps, local):
+interpolating ||U|| 2.02e2 at h = 0.1; carved ||U|| 3.89e2, axis flow 0.0132 and |wall d_y| 2.39e-6 at
+step 4 (interpolating h = 0.1: 0.0130, 2.48e-6); 18 s/step, 0.9 GB.
+
     python stenosis_fsi_interpolating.py [--h 0.1 --k 2 --R 0.1 --dt 1e-4 --steps 100 --every 50] --out F.npz
+    python stenosis_fsi_interpolating.py --family carved --transfer full --tau-F 858.14 --tau-I 72.43 ...
 """
 import json
 import time as clock
@@ -41,6 +47,7 @@ import stenosis_ns as sn
 from component_bc import DIRICHLET, NEUMANN
 from fsi_transient import FSITransient, rss_mb, t
 from stenosis_interpolating import wall_points
+from ngstpm import boundary_facets
 
 H = 0.6
 TAU_F = 1 + sn.RHO * sn.W0_MAX / (2 * sn.MU)
@@ -84,15 +91,19 @@ def two_domain_mesh(h, R):
     return mesh, DF, ~DF, W
 
 
-def setup(h, order, dt, R, mat=hd.MATERIAL, full=False, solver="superlu", tau_F=TAU_F, tau_I=None):
+def setup(h, order, dt, R, mat=hd.MATERIAL, full=False, solver="superlu", tau_F=TAU_F, tau_I=None,
+          family="interpolating"):
     """The FSITransient run at rest; run.R, run.h, run.D (= D_F) for stenosis_ns.wall_shear.
-    tau_I: the fluid tau on the interface faces only (MATLAB fluid_tau_interface; tupuls_R0p10_f3
-    has tau_F 858.14, tau_I 72.43), through a P0 facet indicator of "interface"."""
-    mesh, DF, DS, W = two_domain_mesh(h, R)
+    tau_I: the fluid tau on Gamma_h^F only (MATLAB fluid_tau_interface; tupuls_R0p10_f3 has
+    tau_F 858.14, tau_I 72.43), through the facet indicator of boundary_facets(mesh, D_F).
+    family "carved": stenosis_comparison.carve on MATLAB's combo grid (run.polyline = None)."""
+    if family == "carved":
+        mesh, _, DF, DS = sc.carve(h, R, grid="combo")
+        W = None
+    else:
+        mesh, DF, DS, W = two_domain_mesh(h, R)
     if tau_I is not None:
-        ind = GridFunction(FacetFESpace(mesh, order=0))
-        ind.Set(1, definedon=mesh.Boundaries("interface"))
-        tau_F = tau_F + (tau_I - tau_F) * ind
+        tau_F = tau_F + (tau_I - tau_F) * boundary_facets(mesh, DF)[1]
     zero = CF((0, 0))
     gD = CF((w0_cf() * (1 - (y / sn.HALF) ** 2), 0))
     g = lambda X, Y: CF((X - X, Y - Y))                           # u_F - eta' = 0 at xbar
@@ -109,13 +120,14 @@ def profiles(run):
     return dict(sc.profiles(run), wss=(X, tau))
 
 
-def march(h, order, dt, nsteps, R, every, log=print, full=False, checkpoint=None, tau_F=TAU_F, tau_I=None):
+def march(h, order, dt, nsteps, R, every, log=print, full=False, checkpoint=None, tau_F=TAU_F, tau_I=None,
+          family="interpolating"):
     """checkpoint(run, norms, snaps, status): called after each snapshot (writes the partial
     result, so a run stopped by its wall-time limit keeps what it reached)."""
     t0 = clock.time()
-    run = setup(h, order, dt, R, full=full, tau_F=tau_F, tau_I=tau_I)
-    log(f"interpolating FSI: h = {h}, k = {order}, R = {R}, dt = {dt}, {nsteps} steps; fluid {run.DF.NumSet()}, "
-        f"wall {run.DS.NumSet()} elements, {len(run.polyline)} interface points; ndof {run.fes.ndof}; tau_F "
+    run = setup(h, order, dt, R, full=full, tau_F=tau_F, tau_I=tau_I, family=family)
+    log(f"{family} FSI: h = {h}, k = {order}, R = {R}, dt = {dt}, {nsteps} steps; fluid {run.DF.NumSet()}, "
+        f"wall {run.DS.NumSet()} elements, {"-" if run.polyline is None else len(run.polyline)} interface points; ndof {run.fes.ndof}; tau_F "
         f"{tau_F:.4g}, interface {tau_I}; full {full}; setup {clock.time() - t0:.1f} s, RSS {rss_mb():.0f} MB",
         flush=True)
     norms, snaps, states = [], {}, {}
@@ -170,14 +182,15 @@ if __name__ == "__main__":
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--every", type=int, default=50, help="profiles every so many steps")
     p.add_argument("--transfer", choices=("pk", "full"), default="pk")
+    p.add_argument("--family", choices=("interpolating", "carved"), default="interpolating")
     p.add_argument("--tau-F", type=float, default=TAU_F, help="fluid tau (MATLAB fluid_tau)")
     p.add_argument("--tau-I", type=float, help="fluid tau on the interface faces (MATLAB fluid_tau_interface)")
     p.add_argument("--out", help="PATH.npz")
     a = p.parse_args()
     params = dict(driver="stenosis_fsi_interpolating", h=a.h, k=a.k, R=a.R, dt=a.dt, steps=a.steps,
-                  transfer=a.transfer, tau_F=a.tau_F, tau_I=a.tau_I)
+                  transfer=a.transfer, tau_F=a.tau_F, tau_I=a.tau_I, family=a.family)
     ckpt = None if not a.out else lambda r, n, s, st: save(a.out, r, n, s, st, params)
     run, norms, snaps, status = march(a.h, a.k, a.dt, a.steps, a.R, a.every, full=a.transfer == "full",
-                                      checkpoint=ckpt, tau_F=a.tau_F, tau_I=a.tau_I)
+                                      checkpoint=ckpt, tau_F=a.tau_F, tau_I=a.tau_I, family=a.family)
     if a.out:
         save(a.out, run, norms, snaps, status, params)
