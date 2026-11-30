@@ -356,18 +356,19 @@ def retry_refused(mesh, phi, edges, snapped, min_angle=10.0, inside=1e-8):
             if v in snapped or v in moved:
                 continue
             n = np.array(_grad_np(phi, T[v]))
-            Q = P.copy()
-            Q[v] = T[v] - inside * n / np.linalg.norm(n)
             st = star(v)
-            area, ang = _quality(Q, tris[st])
-            ang0 = _quality(P, tris[st])[1]
-            in0 = (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris[st]].all(1)
-            in1 = (np.asarray(phi(Q[:, 0], Q[:, 1])) < 0)[tris[st]].all(1)
+            S = tris[st]  # only the star of v changes: phi and the quality there
+            ang0 = _quality(P, S)[1]
+            in0 = (np.asarray(phi(P[S, 0], P[S, 1])) < 0).all(1)
+            old = P[v].copy()
+            P[v] = T[v] - inside * n / np.linalg.norm(n)
+            area, ang = _quality(P, S)
+            in1 = (np.asarray(phi(P[S, 0], P[S, 1])) < 0).all(1)
             floor = min(min_angle, ang0[in0].min() if in0.any() else 90.0)
             if (sgn[st] * area > 0).all() and (ang[in1] >= floor - 1e-12).all():
-                P = Q
                 moved.append(v)
                 break
+            P[v] = old
         else:
             left.append(e)
     mesh.ngmesh.Coordinates()[:] = P
