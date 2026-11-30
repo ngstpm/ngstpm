@@ -8,6 +8,7 @@ from ngsolve import VOL
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
 import elastodynamics_geometry as eg  # noqa: E402
+import ngstpm  # noqa: E402
 import elastodynamics_spectrum as es  # noqa: E402
 from elasticity_tpm import EXAMPLES, background_mesh  # noqa: E402
 from ngstpm import boundary_facets, unfitted_domain  # noqa: E402
@@ -172,7 +173,7 @@ def test_mesh_snapping_any_phi():
     h kappa_max ~ 0.3): D_h is the elements with phi < 0 at all vertices, and the acceptance
     numbers of the tsclosest test hold."""
     phi = lambda X, Y: (X / 0.9)**2 + (Y / 0.55)**2 - 1  # noqa: E731
-    mesh, D = eg.mesh_snapping(eg.load_mesh("structured:0.1"), phi)
+    mesh, D = ngstpm.mesh_snapping(eg.load_mesh("structured:0.1"), phi)  # the public API
     P = mesh.ngmesh.Coordinates()
     tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
     assert list(D) == (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1).tolist()
