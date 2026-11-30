@@ -169,7 +169,8 @@ def save(path, run, norms, snaps, status, params):
     for n, U in getattr(run, "states", {}).items():           # full double-precision states
         data[f"U_{n}"] = U
     np.savez(path, **data)
-    run.mesh.ngmesh.Save(path[:-4] + "_mesh.vol.gz")
+    if params.get("family") != "carved":   # Mesh.Save segfaults on background_mesh (one face descriptor,
+        run.mesh.ngmesh.Save(path[:-4] + "_mesh.vol.gz")   # seven bc names); rebuild it with sc.carve
 
 
 if __name__ == "__main__":
