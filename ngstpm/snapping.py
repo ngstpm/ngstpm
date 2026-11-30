@@ -185,13 +185,22 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the tuck (tsclosest)
     faces = {v: np.flatnonzero((G == v).any(1)) for v in movable}  # rows of G at v
 
-    def worst_all(v, X):
-        """worst(v, X[k]) for every row of X (K, 2): the min angle over the elements of D_h in
-        the star of v moved to X[k], -1 if an element inverts or a face of Gamma_h at v bulges."""
-        st = star(v)
-        T = tris[st]
+    cache = {}
+
+    def local(v):  # the star of v and the faces of Gamma_h at v (fixed: only coordinates change)
+        if v not in cache:
+            st = star(v)
+            T = tris[st]
+            E = G[faces[v]]
+            cache[v] = (T, T == v, inD[st], sgn[st], E, E[:, 0] == v, E[:, 1] == v, capG[faces[v]] + 1e-12)
+        return cache[v]
+
+    def angles_all(v, X):
+        """For every row of X (K, 2): the min angle over the elements of D_h in the star of v
+        moved to X[k], -1 if an element inverts (the faces of Gamma_h are not checked here)."""
+        T, Tv, inDs, sgns = local(v)[:4]
         C = np.broadcast_to(P[T], (len(X), *T.shape, 2)).copy()  # (K, T, 3, 2)
-        C[:, T == v] = X[:, None]
+        C[:, Tv] = X[:, None]
         a, b, c = C[:, :, 0], C[:, :, 1], C[:, :, 2]
         u, w = b - a, c - a
         area = 0.5 * (u[..., 0] * w[..., 1] - u[..., 1] * w[..., 0])
@@ -200,17 +209,22 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
             x, y = q - p, r - p
             ang.append(np.degrees(np.arccos(np.clip((x * y).sum(-1) / np.sqrt((x * x).sum(-1))
                                                      / np.sqrt((y * y).sum(-1)), -1, 1))))
-        ang = np.min(ang, axis=0)[:, inD[st]]
+        ang = np.min(ang, axis=0)[:, inDs]
         out = ang.min(1) if ang.shape[1] else np.full(len(X), 90.0)
-        out[~(sgn[st] * area > 0).all(1)] = -1.0
-        if len(faces[v]):
-            E = G[faces[v]]  # (F, 2)
-            A = np.broadcast_to(P[E[:, 0]], (len(X), len(E), 2)).copy()
-            B = np.broadcast_to(P[E[:, 1]], (len(X), len(E), 2)).copy()
-            A[:, E[:, 0] == v], B[:, E[:, 1] == v] = X[:, None], X[:, None]
-            m = np.maximum(0.0, _face_max(phi, A, B))  # (K, F)
-            out[(m > capG[faces[v]] + 1e-12).any(1)] = -1.0
+        out[~(sgns * area > 0).all(1)] = -1.0
         return out
+
+    def bulges(v, X):
+        """For every row of X (K, 2): does a face of Gamma_h at v, with v moved to X[k], bulge
+        further outside Omega than before smoothing? (Row-independent: X may be any subset.)"""
+        E, E0, E1, cap = local(v)[4:]
+        if not len(E):
+            return np.zeros(len(X), dtype=bool)
+        A = np.broadcast_to(P[E[:, 0]], (len(X), len(E), 2)).copy()
+        B = np.broadcast_to(P[E[:, 1]], (len(X), len(E), 2)).copy()
+        A[:, E0], B[:, E1] = X[:, None], X[:, None]
+        m = np.maximum(0.0, _face_max(phi, A, B))  # (K, F)
+        return (m > cap).any(1)
 
     done = set()
     moved = np.zeros(len(P), dtype=int)  # the tick of the last move of each vertex
@@ -235,8 +249,14 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
             if v in snapped:
                 cands = [onto_gamma(Y, v) for Y in cands]
             Y = np.array([P[v]] + cands)
-            q = worst_all(v, Y)
+            q = angles_all(v, Y)
             ok = np.sign(phi(Y[:, 0], Y[:, 1])) == side[v]
+            # the bulge only for the rows that could be chosen (q[k] > q[0] + 1e-9, ok[k]): the
+            # others never are. Row 0 (P[v]) never bulges: every accepted position was checked.
+            k = np.flatnonzero(ok & (q > q[0] + 1e-9))
+            k = k[k > 0]
+            if len(k):
+                q[k[bulges(v, Y[k])]] = -1.0
             best, X = q[0], None
             for k in range(1, len(Y)):
                 if q[k] > best + 1e-9 and ok[k]:
