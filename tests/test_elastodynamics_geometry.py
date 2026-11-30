@@ -165,3 +165,17 @@ def test_coarse_kidney_warns_curvature_unresolved():
         warnings.filterwarnings("error", message=".*30-degree")
         mesh = eg.snapped("kidney", eg.load_mesh("structured:0.025"), "tsclosest:10")[0]
     assert mesh.h_kappa < 0.75
+
+
+def test_mesh_snapping_any_phi():
+    """mesh_snapping on a level set that is no example case and not a distance (an ellipse,
+    h kappa_max ~ 0.3): D_h is the elements with phi < 0 at all vertices, and the acceptance
+    numbers of the tsclosest test hold."""
+    phi = lambda X, Y: (X / 0.9)**2 + (Y / 0.55)**2 - 1  # noqa: E731
+    mesh, D = eg.mesh_snapping(eg.load_mesh("structured:0.1"), phi)
+    P = mesh.ngmesh.Coordinates()
+    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
+    assert list(D) == (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1).tolist()
+    inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
+    assert mesh.h_kappa < 0.75 and inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
+    assert dense_bulge(mesh, phi) <= 0

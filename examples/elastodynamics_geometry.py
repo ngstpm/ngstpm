@@ -19,7 +19,7 @@ import elastodynamics_spectrum as es
 from elasticity_tpm import prune, _project, _teeth, _keep_largest_component, _remove
 from netgen.meshing import MeshPoint, Pnt, PointId
 from ngsolve import Mesh, VOL
-from ngstpm import boundary_facets, transfer_paths
+from ngstpm import boundary_facets, transfer_paths, unfitted_domain
 
 
 def offsets(mesh, phi, D, npts=5):
@@ -494,6 +494,42 @@ def domain(case, mesh, variant):
     raise ValueError(variant)
 
 
+def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
+    """Mesh snapping of a background mesh to Omega = {phi < 0}: snap_closest (guard min_angle,
+    degrees), then tuck (Gamma_h inside Omega), then smooth. phi: a callable phi(X, Y) that
+    accepts both numpy arrays and the ngsolve coordinates x, y (as the EXAMPLES of
+    elasticity_tpm), negative inside, smooth with grad phi != 0 near Gamma; it need not be a
+    distance. Warns when h kappa_max > 0.75 (the 30-degree bound on the angles of D_h is
+    claimed only below); raises RuntimeError if tuck leaves Gamma_h outside Omega or inverts
+    an element. The mesh is modified in place; returns (the new Mesh, D_h = the elements with
+    phi < 0 at all vertices). The Mesh carries off_gamma (the vertices of Gamma_h allowed off
+    Gamma, for check()), refused_edges and h_kappa."""
+    P0 = mesh.ngmesh.Coordinates().copy()
+    mesh, n, refused = snap_closest(mesh, phi, min_angle)
+    print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
+    hk, h, kappa = h_kappa(mesh, phi)
+    if hk > 0.75:
+        warnings.warn(f"h kappa_max = {hk:.2f} > 0.75 (h = {h:.3g}, kappa_max = {kappa:.3g}): the mesh "
+                      "does not resolve the curvature of Gamma, the 30-degree bound on the angles of "
+                      "D_h is not guaranteed")
+    refused_edges = mesh.refused_edges
+    off = {v for e in refused_edges for v in e}  # the vertices of refused cut edges
+    if do_tuck:
+        P1 = mesh.ngmesh.Coordinates().copy()
+        mesh, b, m, inv = tuck(mesh, phi)
+        print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
+        if b > 0 or inv:
+            raise RuntimeError(f"tuck left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
+        off |= set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)))
+    if do_smooth:
+        mesh, m = smooth(mesh, phi, P0)
+        print(f"smooth: {m} vertices moved", flush=True)
+    mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)
+    mesh.refused_edges = refused_edges
+    mesh.h_kappa = hk
+    return mesh, unfitted_domain(mesh, phi)[0]
+
+
 def snapped(case, mesh, variant):
     """(mesh, phi, D) of a snapping variant "snap:alpha" (from the unpruned D_h) or "psnap:alpha"
     (from the pruned one), "closest:angle" (snap_closest), "pclosest:angle" (then pruned),
@@ -508,30 +544,9 @@ def snapped(case, mesh, variant):
     every kidney mesh with h kappa_max <= 0.75 passes; 22.7 degrees at 1.07)."""
     name, _, c = variant.partition(":")
     if name in ("closest", "pclosest", "sclosest", "tclosest", "tsclosest"):
-        phi = es.EXAMPLES[es.CASES[case]]
-        P0 = mesh.ngmesh.Coordinates().copy()
-        mesh, n, refused = snap_closest(mesh, phi, float(c) if c else 10.0)
-        print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
-        hk, h, kappa = h_kappa(mesh, phi)
-        if hk > 0.75:
-            warnings.warn(f"h kappa_max = {hk:.2f} > 0.75 (h = {h:.3g}, kappa_max = {kappa:.3g}): the mesh "
-                          "does not resolve the curvature of Gamma, the 30-degree bound on the angles of "
-                          "D_h is not guaranteed")
-        refused_edges = mesh.refused_edges
-        off = {v for e in refused_edges for v in e}  # the vertices of refused cut edges
-        if name in ("tclosest", "tsclosest"):
-            P1 = mesh.ngmesh.Coordinates().copy()
-            mesh, b, m, inv = tuck(mesh, phi)
-            print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
-            if b > 0 or inv:
-                raise RuntimeError(f"tuck left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
-            off |= set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)))
-        if name in ("sclosest", "tsclosest"):
-            mesh, m = smooth(mesh, phi, P0)
-            print(f"smooth: {m} vertices moved", flush=True)
-        mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)
-        mesh.refused_edges = refused_edges
-        mesh.h_kappa = hk
+        mesh, _ = mesh_snapping(mesh, es.EXAMPLES[es.CASES[case]], float(c) if c else 10.0,
+                                do_tuck=name in ("tclosest", "tsclosest"),
+                                do_smooth=name in ("sclosest", "tsclosest"))
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
         mesh.off_gamma, mesh.h_kappa = [], None
