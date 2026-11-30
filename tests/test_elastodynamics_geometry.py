@@ -227,3 +227,9 @@ def test_gap_stats(case):
         assert abs(D - 1e-8) < 1e-10
     else:
         assert 1e-8 < D <= 1.5 * h**2
+
+
+def test_gap_stats_empty_gamma_h():
+    """No element in D_h (phi > 0 everywhere): a clear error, not a numpy one."""
+    with pytest.raises(ValueError, match="Gamma_h is empty"):
+        ngstpm.snapping.gap_stats(eg.load_mesh("structured:0.5"), lambda X, Y: X * X + Y * Y + 1)

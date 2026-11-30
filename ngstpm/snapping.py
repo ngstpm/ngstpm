@@ -498,6 +498,8 @@ def gap_stats(mesh, phi):
     P = P[:, :2]
     inD = (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)
     F = _gamma_h_faces(tris, inD)
+    if not len(F):
+        raise ValueError("Gamma_h is empty")
     h_gamma = float(np.linalg.norm(P[F[:, 0]] - P[F[:, 1]], axis=1).max())
     D = max(float(np.linalg.norm(P[v] - _project(phi, P[v]))) for v in np.unique(F))
     h = h_kappa(mesh, phi)[1]
