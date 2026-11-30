@@ -99,13 +99,15 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
     choice = {e: min(e, key=dist.get) for e in cut}
     tried = {e: {choice[e]} for e in cut}
     refused = []
+    flat = np.flatnonzero(sgn == 0)  # degenerate elements: bad in every round, moved or not
     for _ in range(rounds):
         moved = set(choice.values()) | on
         P = P0.copy()
         for v in moved:
             P[v] = target[v]
-        area, ang = _quality(P, tris)
-        bad = np.flatnonzero((sgn * area <= 0) | (ang < np.minimum(min_angle, ang0) - 1e-12))
+        S = np.flatnonzero(np.isin(tris, list(moved)).any(1))  # the others are as in P0
+        area, ang = _quality(P, tris[S])
+        bad = np.union1d(S[(sgn[S] * area <= 0) | (ang < np.minimum(min_angle, ang0[S]) - 1e-12)], flat)
         if not len(bad):
             break
         undo = set()
