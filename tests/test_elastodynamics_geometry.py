@@ -212,3 +212,18 @@ def test_tuck_angle_guard_binds():
     assert ((np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1) == inD).all()
     ang = eg._quality(P, tris)[1]
     assert (ang[inD] >= np.minimum(89.0, ang0[inD]) - 1e-9).all()
+
+
+@pytest.mark.parametrize("case", ["disk", "kidney"])
+def test_gap_stats(case):
+    """Structured h = 0.05, tsclosest:10: the faces of Gamma_h are at most 2 h long (measured
+    1.63 h disk, 1.54 h kidney); the disk vertices of Gamma_h are at the inward shift 1e-8 from
+    Gamma, the kidney ones up to the tuck depth, O(h^2) (measured 0.95 h^2)."""
+    mesh, phi, _ = eg.snapped(case, eg.load_mesh("structured:0.05"), "tsclosest:10")
+    h_gamma, D, ratio = ngstpm.snapping.gap_stats(mesh, phi)
+    h = h_gamma / ratio
+    assert 1 < ratio <= 2
+    if case == "disk":
+        assert abs(D - 1e-8) < 1e-10
+    else:
+        assert 1e-8 < D <= 1.5 * h**2

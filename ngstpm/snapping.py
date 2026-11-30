@@ -9,7 +9,8 @@ mesh_snapping(mesh, phi) runs, in this order,
     smooth        smart Laplacian smoothing near Gamma_h (snapped vertices slide along Gamma),
                   raising the minimum angle without changing D_h or pushing Gamma_h out.
 check(mesh, phi, exempt) returns the acceptance numbers; h_kappa(mesh, phi) the resolution
-h kappa_max (the 30-degree bound on the angles of D_h is claimed for h kappa_max <= 0.75).
+h kappa_max (the 30-degree bound on the angles of D_h is claimed for h kappa_max <= 0.75);
+gap_stats(mesh, phi) the longest face of Gamma_h and the largest distance of its vertices to Gamma.
 phi: a callable phi(X, Y) on numpy arrays and on the ngsolve coordinates x, y, negative in
 Omega, smooth with grad phi != 0 near Gamma (it need not be a distance). 2D triangle meshes.
 """
@@ -487,6 +488,20 @@ def h_kappa(mesh, phi, d=1e-4):
     T = tris[inD & np.isin(tris, V).any(1)]
     h = float(np.median(np.linalg.norm(P[T] - P[T[:, [1, 2, 0]]], axis=2)))
     return h * kappa, h, kappa
+
+
+def gap_stats(mesh, phi):
+    """(h_Gamma, D, h_Gamma / h) for D_h = {phi < 0 at all vertices}: h_Gamma the longest face of
+    Gamma_h, D the largest Euclidean distance from a vertex of Gamma_h to its projection onto
+    Gamma (Newton along grad phi, an upper bound of its distance to Gamma), h as in h_kappa()."""
+    P, tris = _arrays(mesh)
+    P = P[:, :2]
+    inD = (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)
+    F = _gamma_h_faces(tris, inD)
+    h_gamma = float(np.linalg.norm(P[F[:, 0]] - P[F[:, 1]], axis=1).max())
+    D = max(float(np.linalg.norm(P[v] - _project(phi, P[v]))) for v in np.unique(F))
+    h = h_kappa(mesh, phi)[1]
+    return h_gamma, D, h_gamma / h
 
 
 def _grad_np(phi, X, d=1e-7):
