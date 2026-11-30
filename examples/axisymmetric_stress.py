@@ -48,7 +48,7 @@ from ngsolve import *
 
 import axisymmetric_ns as th
 from elasticity import free_dofs, skew, solve_linear_system, spaces as el_spaces, stress
-from ngstpm import boundary_ds
+from ngstpm import SideEval, boundary_ds, transfer_paths
 from oseen_stress import stabilization
 
 R = y                                   # the weight
@@ -94,17 +94,17 @@ def convection(lhs, trial, test, q, skip):
     lhs += (q * n) * uhat * (v - (1 - skip) * muh) * dx(element_boundary=True, bonus_intorder=2)
 
 
-def oseen(mesh, order, mu, f, g, gN, q=None, S=None, dirichlet="inlet|wall", factor=None, path=None, gw=None):
+def oseen(mesh, order, mu, f, g, gN, q=None, S=None, dirichlet="inlet|wall", factor=None, path=None, gw=None, on="wall"):
     """One solve: Stokes if q is None. g on the faces of dirichlet, gN (vector CF) on "outlet"
     (zero if None), the axis faces inert. S: the stabilisation constant (default mu).
-    path: a TransferPath from the "wall" faces (interpolating TPM, note Section 4.4): the wall
-    leaves dirichlet and its trace row is the transferred condition, weighted by r,
+    path: a TransferPath from the faces of the boundary `on` (interpolating TPM, note Section
+    4.4): they leave dirichlet and their trace row is the transferred condition, weighted by r,
         < uhat + int_x^xbar (A_m(sigma, s) + S(gamma)) e dl, mu >_r = < gw(xbar), mu >_r,
     gw(X, Y): the wall velocity (a callable; None: zero).
     Returns gfu (the components of spaces) and the component GridFunctions."""
     S = mu if S is None else S
     if path is not None:
-        dirichlet = "|".join(b for b in dirichlet.split("|") if b != "wall")
+        dirichlet = "|".join(b for b in dirichlet.split("|") if b != on)
     fes, top = spaces(mesh, order, dirichlet + "|axis")
     trial, test = fes.TnT()
     lhs = BilinearForm(fes, condense=True)
@@ -115,12 +115,12 @@ def oseen(mesh, order, mu, f, g, gN, q=None, S=None, dirichlet="inlet|wall", fac
     if q is not None:
         convection(lhs, trial, test, q, skip)
     flux = 1
-    if path is not None:                             # no flux row on the wall: the transfer row instead
+    if path is not None:                             # no flux row on `on`: the transfer row instead
         wall = GridFunction(FacetFESpace(mesh, order=0))
-        wall.Set(1, definedon=mesh.Boundaries("wall"))
+        wall.Set(1, definedon=mesh.Boundaries(on))
         flux = 1 - wall
         sigma, s, gam = stress(trial[0], trial[1]), trial[8], trial[4]
-        dB = boundary_ds(mesh, facets=mesh.Boundaries("wall"), bonus_intorder=max(6, 2 * order))
+        dB = boundary_ds(mesh, facets=mesh.Boundaries(on), bonus_intorder=max(6, 2 * order))
         lhs += trial[5].Transfer(path, gradient=compliance3(sigma, s, mu)[0] + skew(gam)) * test[5] * R * dB
         if gw is not None:
             rhs += gw(*path.target) * test[5] * R * dB
@@ -176,7 +176,8 @@ def postprocess_q(mesh, order, mu, gfu):
     return q
 
 
-def picard(mesh, order, mu, f, g, gN=None, tol=1e-8, maxit=50, log=print, gfu=None, path=None, gw=None):
+def picard(mesh, order, mu, f, g, gN=None, tol=1e-8, maxit=50, log=print, gfu=None, path=None, gw=None,
+           on="wall"):
     """Picard from Stokes (or from gfu): steps until |u^n - u^(n-1)|_r / |u^(n-1)|_r < tol.
     path, gw: as in oseen (interpolating TPM). Returns gfu, the number of solves and the last q**."""
     q, S = None, None
@@ -185,7 +186,7 @@ def picard(mesh, order, mu, f, g, gN=None, tol=1e-8, maxit=50, log=print, gfu=No
         S = stabilization(mesh, fields(gfu)[2], mu, order)
     prev = None if gfu is None else fields(gfu)[2]
     for it in range(1, maxit + 1):
-        gfu = oseen(mesh, order, mu, f, g, gN, q, S, path=path, gw=gw)
+        gfu = oseen(mesh, order, mu, f, g, gN, q, S, path=path, gw=gw, on=on)
         u = fields(gfu)[2]
         inc = None
         if prev is not None:
@@ -200,35 +201,108 @@ def picard(mesh, order, mu, f, g, gN=None, tol=1e-8, maxit=50, log=print, gfu=No
     raise RuntimeError(f"Picard did not converge in {maxit} steps (increment {inc:.2e})")
 
 
-def wall_shear(mesh, gfu, mu, zmin=-5.0, zmax=30.0, nq=5):
+def wall_shear(mesh, gfu, mu, zmin=-5.0, zmax=30.0, nq=5, wall=None):
     """(z, tau_w / tau_P) at nq points of each wall face, sorted (axisymmetric_ns.wall_shear with
-    sigma_h: -t . sigma_h n / (4 mu))."""
-    sigma = BoundaryFromVolumeCF(fields(gfu)[0])
-    nv = specialcf.normal(2)
-    tau = -CF((nv[1], -nv[0])) * (sigma * nv) / (4 * mu)
+    sigma_h: -t . sigma_h n / (4 mu)). wall = (r_wall, dr_wall) (floats, interpolating TPM): read
+    at the end xbar = (z, r_wall(z)) of the vertical path from the point of the face, sigma_h
+    extrapolated from the element of the face, t and n those of Sigma at xbar."""
+    if wall is None:
+        sigma = BoundaryFromVolumeCF(fields(gfu)[0])
+        nv = specialcf.normal(2)
+        tau = -CF((nv[1], -nv[0])) * (sigma * nv) / (4 * mu)
+    else:
+        tz, tr_ = Parameter(0.0), Parameter(0.0)
+        D = BitArray(mesh.ne)
+        D.Set()
+        sigma = SideEval(fields(gfu)[0], CF((tz, tr_)), mesh, D)
+        r, dr = wall
     pts = []
     for el in mesh.Elements(BND):
-        if el.mat != "wall":
+        if el.mat not in ("wall", "sigma"):
             continue
         tr = mesh.GetTrafo(el)
+        if wall is not None:
+            K = mesh[mesh[el.edges[0]].elements[0]]
+            c = np.mean([mesh[v].point for v in K.vertices], axis=0)
         for t in (np.arange(nq) + 0.5) / nq:
             mip = tr(t)
-            if zmin <= x(mip) <= zmax:
-                pts.append((x(mip), tau(mip)))
+            z = x(mip)
+            if not zmin <= z <= zmax:
+                continue
+            if wall is None:
+                pts.append((z, tau(mip)))
+                continue
+            q = np.array((z, y(mip)))
+            mp = mesh(*(q + 1e-3 * (c - q)))
+            assert mp.nr == K.nr, "the sample point left its element"
+            tz.Set(z)
+            tr_.Set(r(z))
+            S = np.array(sigma(mp)).reshape(2, 2)
+            nrm = np.hypot(1, dr(z))
+            n_, t_ = np.array((-dr(z), 1)) / nrm, np.array((1, dr(z))) / nrm
+            pts.append((z, -t_ @ S @ n_ / (4 * mu)))
     pts.sort()
     return np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
 
 
-def tu(Ds, Ls, Res, k, h, hnear, log=print):
-    """Tu's stenosis (axisymmetric_ns.run with this solver); Picard continued along Res."""
-    mesh = th.tube_mesh(Ds, Ls, h, hnear, order=k)
-    log(f"Tu stenosis HDG D_s = {Ds:g}, L_s = {Ls:g}, k = {k}, h = {h:g} (near {hnear:g}): {mesh.ne} elements")
+def interpolating_mesh(Ds, Ls, h=0.25, hnear=0.05, zone=(-4.0, 25.0)):
+    """th.tube_mesh with the curved wall replaced by the polygon through points of it, about
+    hnear apart, with vertices at the ends z = +-L/2 of the stenosis (where r_wall is only C^1);
+    straight elements (gap O(h^2)). The faces with |z| <= L/2 are "sigma", the straight rest
+    "wall" (there Gamma_h = Sigma, so the transfer is the Dirichlet condition: its rows only made
+    UMFPACK's factorization 250 times slower, 26 s against 0.1 s at hnear 0.1).
+    Returns the mesh, the level set and (r_wall, dr_wall)."""
+    from netgen.geom2d import SplineGeometry
+    r = th.wall(Ds, Ls)
+    L = Ls if th.SHAPE["Ls"] == "full" else 2 * Ls
+    a, b = zone
+    geo = SplineGeometry()
+    pts = [geo.AppendPoint(*q) for q in ((th.Z_IN, 0), (a, 0), (b, 0), (th.Z_OUT, 0),
+                                         (th.Z_OUT, 1), (b, 1), (a, 1), (th.Z_IN, 1))]
+    for i, j, bc, left in ((0, 1, "axis", 1), (1, 2, "axis", 2), (2, 3, "axis", 3), (3, 4, "outlet", 3),
+                           (4, 5, "wall", 3), (6, 7, "wall", 1), (7, 0, "inlet", 1)):
+        geo.Append(["line", pts[i], pts[j]], leftdomain=left, rightdomain=0, bc=bc)
+    geo.Append(["line", pts[1], pts[6]], leftdomain=1, rightdomain=2, bc="cut")
+    geo.Append(["line", pts[2], pts[5]], leftdomain=2, rightdomain=3, bc="cut")
+    zs = np.concatenate([np.linspace(b, L / 2, max(1, round((b - L / 2) / hnear)) + 1),
+                         np.linspace(L / 2, -L / 2, max(1, round(L / hnear)) + 1)[1:],
+                         np.linspace(-L / 2, a, max(1, round((-L / 2 - a) / hnear)) + 1)[1:]])
+    wp = [pts[5]] + [geo.AppendPoint(z, r(z)) for z in zs[1:-1]] + [pts[6]]
+    for i in range(len(wp) - 1):                # from z = b back to z = a (counterclockwise around 2)
+        z0, z1 = geo.PointData()[0][wp[i]], geo.PointData()[0][wp[i + 1]]
+        bc = "sigma" if max(abs(z0), abs(z1)) <= L / 2 + 1e-12 else "wall"
+        geo.Append(["line", wp[i], wp[i + 1]], leftdomain=2, rightdomain=0, bc=bc, maxh=hnear)
+    geo.SetDomainMaxH(2, hnear)
+    mesh = Mesh(geo.GenerateMesh(maxh=h))
+    delta = 1 - r(0)
+
+    def phi(Z, Y):                              # Y - r_wall(Z), as a CF (IfPos, the float wall cannot)
+        return Y - IfPos(L / 2 - Z, IfPos(L / 2 + Z, 1 - delta / 2 * (1 + cos(2 * pi * Z / L)), 1), 1)
+
+    def dr(z):
+        return delta / 2 * 2 * np.pi / L * np.sin(2 * np.pi * z / L) if abs(z) <= L / 2 else 0.0
+    return mesh, phi, (r, dr)
+
+
+def tu(Ds, Ls, Res, k, h, hnear, log=print, interpolating=False):
+    """Tu's stenosis (axisymmetric_ns.run with this solver); Picard continued along Res.
+    interpolating: the mesh of interpolating_mesh and the wall condition transferred along
+    vertical paths (wall shear at their ends)."""
+    path = wall = None
+    if interpolating:
+        mesh, phi, wall = interpolating_mesh(Ds, Ls, h, hnear)
+        path = transfer_paths(mesh, phi, kind="vertical", order=k + 4, facets=mesh.Boundaries("sigma"))
+    else:
+        mesh = th.tube_mesh(Ds, Ls, h, hnear, order=k)
+    log(f"Tu stenosis HDG{' interpolating TPM' if interpolating else ''} D_s = {Ds:g}, L_s = {Ls:g}, k = {k}, "
+        f"h = {h:g} (near {hnear:g}): {mesh.ne} elements")
     g = CF((IfPos(x - th.Z_IN - 1e-9, 0, 2 * (1 - y * y)), 0))      # Tu's (6) on the inlet, 0 on the wall
     gfu, rows_ = None, []
     for Re in Res:
         mu = 2.0 / Re
-        gfu, its, _ = picard(mesh, k, mu, CF((0, 0)), g, None, gfu=gfu, maxit=150, log=lambda *a: None)
-        zs, tau = wall_shear(mesh, gfu, mu)
+        gfu, its, _ = picard(mesh, k, mu, CF((0, 0)), g, None, gfu=gfu, maxit=150, log=lambda *a: None,
+                             path=path, on="sigma")
+        zs, tau = wall_shear(mesh, gfu, mu, wall=wall)
         ip = int(np.argmax(tau))
         rec = th.recirculation(zs, tau)
         ref = th.TU_PEAK.get((round(Ds, 2), Re))
@@ -248,5 +322,6 @@ if __name__ == "__main__":
     ap.add_argument("--k", type=int, default=2)
     ap.add_argument("--h", type=float, default=0.25)
     ap.add_argument("--hnear", type=float, default=0.05)
+    ap.add_argument("--interpolating", action="store_true", help="interpolating mesh, wall condition transferred")
     a = ap.parse_args()
-    tu(a.Ds, a.Ls, sorted(a.Re), a.k, a.h, a.hnear)
+    tu(a.Ds, a.Ls, sorted(a.Re), a.k, a.h, a.hnear, interpolating=a.interpolating)
