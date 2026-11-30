@@ -116,7 +116,7 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
             cand = [v for v in tris[t] if v in moved]
             if cand:
                 undo.add(max(cand, key=lambda v: np.linalg.norm(target[v] - P0[v])))
-        for e in cut:
+        for e in list(choice):  # the edges refused in earlier rounds are no longer in choice
             if choice[e] in undo:
                 other = e[0] if choice[e] == e[1] else e[1]
                 if other not in tried[e]:

@@ -233,3 +233,11 @@ def test_gap_stats_empty_gamma_h():
     """No element in D_h (phi > 0 everywhere): a clear error, not a numpy one."""
     with pytest.raises(ValueError, match="Gamma_h is empty"):
         ngstpm.snapping.gap_stats(eg.load_mesh("structured:0.5"), lambda X, Y: X * X + Y * Y + 1)
+
+
+def test_snap_closest_refused_edge_in_later_round():
+    """min_angle = 45 on the structured unit circle refuses a cut edge and needs a further round;
+    the refused edge (90, 117) used to raise KeyError there."""
+    mesh, n, refused = eg.snap_closest(eg.load_mesh("structured:0.1"), lambda X, Y: X * X + Y * Y - 1,
+                                       min_angle=45)
+    assert n > 0 and refused == len(mesh.refused_edges) > 0
