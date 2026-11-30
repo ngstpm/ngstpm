@@ -1,0 +1,182 @@
+import sys
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ngsolve import VOL
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
+import elastodynamics_geometry as eg  # noqa: E402
+import ngstpm  # noqa: E402
+import elastodynamics_spectrum as es  # noqa: E402
+from elasticity_tpm import EXAMPLES, background_mesh  # noqa: E402
+from ngstpm import boundary_facets, unfitted_domain  # noqa: E402
+
+CASES = {"disk": "Example 2 (unfitted disk)", "kidney": "Example 3 (kidney)"}
+
+
+def snapped(case, h):
+    phi = EXAMPLES[CASES[case]]
+    mesh, n, refused = eg.snap_closest(background_mesh(h), phi)
+    return mesh, phi, unfitted_domain(mesh, phi)[0], n, refused
+
+
+@pytest.mark.parametrize("case", ["disk", "kidney"])
+def test_snap_closest_puts_gamma_h_on_gamma(case):
+    """Every vertex of Gamma_h lies on Gamma (up to the inward shift), no element of the
+    background mesh is inverted, and the paths are short (R << 1)."""
+    mesh, phi, D, n, refused = snapped(case, 0.15)
+    assert n > 0 and refused == 0
+    gamma = boundary_facets(mesh, D)[0]
+    verts = {v for e in mesh.facets if gamma[e.nr] for v in e.vertices}
+    assert max(abs(phi(*mesh[v].point)) for v in verts) < 1e-6
+    P = np.array([mesh[v].point for v in mesh.vertices])
+    area, ang = eg._quality(P, np.array([[v.nr for v in el.vertices] for el in mesh.Elements(VOL)]))
+    assert (np.sign(area) == np.sign(area[0])).all()
+    assert eg.offsets(mesh, phi, D)[:, 2].max() < 0.3
+
+
+def test_snapped_kidney_velocity_no_growth():
+    """Velocity form on the snapped kidney: max Re lambda = 0 to roundoff (dense spectrum)."""
+    mesh, phi, D, _, _ = snapped("kidney", 0.15)
+    lam = es.dense_spectrum(es.build("velocity", mesh, 1, 0.01, phi, D, ".*"))
+    assert lam.real.max() < 1e-8 * np.abs(lam).max()
+
+
+def test_snapped_kidney_displacement_growth_drops():
+    """Displacement form, kidney h = 0.15: max Re lambda 1.76 unsnapped, 0.023 snapped. The
+    residue is of the kind of the fitted Example 1 (gap O(h^2): 9e-4 at h = 0.2), not zero."""
+    phi = EXAMPLES[CASES["kidney"]]
+    mesh = background_mesh(0.15)
+    before = es.dense_spectrum(es.build("displacement", mesh, 1, 0.01, phi, unfitted_domain(mesh, phi)[0], ".*"))
+    mesh, phi, D, _, _ = snapped("kidney", 0.15)
+    after = es.dense_spectrum(es.build("displacement", mesh, 1, 0.01, phi, D, ".*"))
+    assert before.real.max() > 1.0
+    assert after.real.max() < 1e-3 * np.abs(after).max()
+
+
+def structured(h, L=1.3):
+    from ngsolve.meshes import MakeStructured2DMesh
+    N = round(2 * L / h)
+    return MakeStructured2DMesh(quads=False, nx=N, ny=N, mapping=lambda x, y: (2 * L * x - L, 2 * L * y - L))
+
+
+def test_snap_closest_takes_vertices_on_gamma():
+    """Structured grid h = 0.1: 12 lattice points lie exactly on the unit circle (disk). They
+    are shifted inside, so their elements stay in D_h and the paths stay short."""
+    phi = EXAMPLES[CASES["disk"]]
+    mesh, n, refused = eg.snap_closest(structured(0.1), phi)
+    D = unfitted_domain(mesh, phi)[0]
+    assert refused == 0 and eg.offsets(mesh, phi, D)[:, 2].max() < 0.1
+
+
+@pytest.mark.parametrize("case", ["disk", "kidney"])
+def test_smooth_repairs_snapped_structured_grid(case):
+    """Structured grid h = 0.1: snap-to-closest leaves angles of 11 degrees in D_h; the smoothing
+    (snapped vertices sliding along Gamma) brings them above 30 degrees, keeps D_h and keeps
+    Gamma_h on Gamma."""
+    phi = EXAMPLES[CASES[case]]
+    mesh = structured(0.1)
+    P0 = np.array([mesh[v].point for v in mesh.vertices])
+    mesh, _, _ = eg.snap_closest(mesh, phi)
+    D0 = unfitted_domain(mesh, phi)[0]
+    mesh, m = eg.smooth(mesh, phi, P0)
+    D = unfitted_domain(mesh, phi)[0]
+    assert m > 0 and all(D[i] == D0[i] for i in range(mesh.ne))
+    P = np.array([mesh[v].point for v in mesh.vertices])
+    tris = np.array([[v.nr for v in el.vertices] for el in mesh.Elements(VOL)])
+    area, ang = eg._quality(P, tris)
+    inD = np.array([D[i] for i in range(mesh.ne)])
+    assert (np.sign(area) == np.sign(area[0])).all() and ang[inD].min() > 30
+    gamma = boundary_facets(mesh, D)[0]
+    verts = {v for e in mesh.facets if gamma[e.nr] for v in e.vertices}
+    assert max(abs(phi(*mesh[v].point)) for v in verts) < 1e-6
+
+
+def test_tuck_removes_the_bulge_mode():
+    """Structured kidney h = 0.1, k = 3, velocity form: after snap-to-closest a face of Gamma_h
+    on a concave part of Gamma lies outside Omega and carries a real eigenvalue (rate ~ 400);
+    tucking Gamma_h inside Omega removes it and keeps D_h, also when the smoothing follows."""
+    mesh, phi, D = eg.snapped("kidney", eg.load_mesh("structured:0.1"), "closest:10")
+    assert eg.probe("velocity", mesh, 3, phi, D)[0] > 100
+    for variant in ("tclosest:10", "tsclosest:10"):
+        mesh, phi, D2 = eg.snapped("kidney", eg.load_mesh("structured:0.1"), variant)
+        assert all(D[i] == D2[i] for i in range(mesh.ne))
+        assert eg.probe("velocity", mesh, 3, phi, D2)[0] < 1e-3
+
+
+@pytest.mark.parametrize("h", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("case", ["disk", "kidney"])
+def test_tuck_and_smooth_keep_d_h(case, h):
+    """Structured grids, the steps of tsclosest one by one: tuck leaves Gamma_h inside Omega with
+    no inverted element, and neither snap -> tuck nor tuck -> smooth changes D_h."""
+    phi = EXAMPLES[CASES[case]]
+    mesh = eg.load_mesh(f"structured:{h}")
+    P0 = mesh.ngmesh.Coordinates().copy()
+    mesh, _, _ = eg.snap_closest(mesh, phi)
+    D0 = unfitted_domain(mesh, phi)[0]
+    mesh, bulge, _, inverted = eg.tuck(mesh, phi)
+    D1 = unfitted_domain(mesh, phi)[0]
+    assert bulge <= 0 and inverted == 0
+    assert all(D0[i] == D1[i] for i in range(mesh.ne))
+    mesh, _ = eg.smooth(mesh, phi, P0)
+    D2 = unfitted_domain(mesh, phi)[0]
+    assert all(D1[i] == D2[i] for i in range(mesh.ne))
+
+
+def dense_bulge(mesh, phi, n=2001):
+    """Max phi on n equispaced points per face of Gamma_h (D_h = {phi < 0 at all vertices})."""
+    P = mesh.ngmesh.Coordinates()[:, :2]
+    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
+    F = eg._gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1))
+    s = np.linspace(0, 1, n)[None, :, None]
+    X = P[F[:, 0]][:, None] + s * (P[F[:, 1]] - P[F[:, 0]])[:, None]
+    return float(np.max(phi(X[..., 0], X[..., 1])))
+
+
+@pytest.mark.parametrize("h", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("case", ["disk", "kidney"])
+def test_snap_smooth_tuck_acceptance(case, h):
+    """Structured grids, tsclosest:10: no inverted element, min angle over D_h >= 30 degrees
+    (where h kappa_max <= 0.75),
+    Gamma_h inside Omega (max phi on its faces <= 0, also on 2001 points per face) and its vertices on Gamma up to the inward
+    shift, except the tucked ones and those of refused cut edges."""
+    mesh, phi, D = eg.snapped(case, eg.load_mesh(f"structured:{h}"), "tsclosest:10")
+    inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
+    assert inverted == 0 and bulge <= 0 and on < 1e-7
+    assert angle >= 30 or mesh.h_kappa > 0.75  # claimed only where h resolves the curvature
+    assert dense_bulge(mesh, phi) <= 0  # 17 samples per face missed +2.8e-6 on kidney h = 0.1
+    refused = eg.snap_closest(eg.load_mesh(f"structured:{h}"), phi)[2]
+    assert len(mesh.refused_edges) == refused  # the exempt set is what snap and tuck did
+    P = mesh.ngmesh.Coordinates()
+    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
+    V = np.unique(eg._gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)))
+    off = V[np.abs(phi(P[V, 0], P[V, 1])) > 1e-7]
+    assert set(off.tolist()) <= set(mesh.off_gamma)
+
+
+def test_coarse_kidney_warns_curvature_unresolved():
+    """Structured kidney h = 0.12 (h kappa_max ~ 1): snapped() warns that the 30-degree bound is
+    not guaranteed; h = 0.025 (h kappa_max ~ 0.3) does not."""
+    with pytest.warns(UserWarning, match="30-degree bound"):
+        mesh = eg.snapped("kidney", eg.load_mesh("structured:0.12"), "tsclosest:10")[0]
+    assert mesh.h_kappa > 0.75
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*30-degree")
+        mesh = eg.snapped("kidney", eg.load_mesh("structured:0.025"), "tsclosest:10")[0]
+    assert mesh.h_kappa < 0.75
+
+
+def test_mesh_snapping_any_phi():
+    """mesh_snapping on a level set that is no example case and not a distance (an ellipse,
+    h kappa_max ~ 0.3): D_h is the elements with phi < 0 at all vertices, and the acceptance
+    numbers of the tsclosest test hold."""
+    phi = lambda X, Y: (X / 0.9)**2 + (Y / 0.55)**2 - 1  # noqa: E731
+    mesh, D = ngstpm.mesh_snapping(eg.load_mesh("structured:0.1"), phi)  # the public API
+    P = mesh.ngmesh.Coordinates()
+    tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
+    assert list(D) == (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1).tolist()
+    inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
+    assert mesh.h_kappa < 0.75 and inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
+    assert dense_bulge(mesh, phi) <= 0
