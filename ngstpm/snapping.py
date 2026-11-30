@@ -187,23 +187,25 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the tuck (tsclosest)
     faces = {v: np.flatnonzero((G == v).any(1)) for v in movable}  # rows of G at v
 
-    cache = {}
+    K = 1 + len(steps) + len(pattern) * np.array([8, 2])  # candidates (with P[v]): free, snapped
 
-    def local(v):  # the star of v and the faces of Gamma_h at v (fixed: only coordinates change)
-        if v not in cache:
-            st = star(v)
-            T = tris[st]
-            E = G[faces[v]]
-            cache[v] = (T, T == v, inD[st], sgn[st], E, E[:, 0] == v, E[:, 1] == v, capG[faces[v]] + 1e-12)
-        return cache[v]
+    def local(v):  # the star of v (repeated for the K rows of v) and the faces of Gamma_h at v
+        st = star(v)
+        T = tris[st]
+        E = G[faces[v]]
+        k = K[int(v in snapped)]
+        return (np.tile(T, (k, 1)), np.tile(T == v, (k, 1)), np.tile(inD[st], k), np.tile(sgn[st], k),
+                E, E[:, 0] == v, E[:, 1] == v, capG[faces[v]] + 1e-12, len(T))
 
-    def angles_all(v, X):
-        """For every row of X (K, 2): the min angle over the elements of D_h in the star of v
-        moved to X[k], -1 if an element inverts (the faces of Gamma_h are not checked here)."""
-        T, Tv, inDs, sgns = local(v)[:4]
-        C = np.broadcast_to(P[T], (len(X), *T.shape, 2)).copy()  # (K, T, 3, 2)
-        C[:, Tv] = X[:, None]
-        a, b, c = C[:, :, 0], C[:, :, 1], C[:, :, 2]
+    def angles(vs, Ys):
+        """For every row of the arrays Ys[i] (K_i, 2): the min angle over the elements of D_h in
+        the star of vs[i] moved there, -1 if an element inverts (Gamma_h is not checked here).
+        All rows of all vertices at once (elementwise: as one vertex at a time)."""
+        L = [loc[v] for v in vs]
+        n = np.repeat([l[8] for l in L], [len(Y) for Y in Ys])  # star size of each row
+        C = P[np.concatenate([l[0] for l in L])]  # (M, 3, 2)
+        C[np.concatenate([l[1] for l in L])] = np.repeat(np.concatenate(Ys), n, axis=0)
+        a, b, c = C[:, 0], C[:, 1], C[:, 2]
         u, w = b - a, c - a
         area = 0.5 * (u[..., 0] * w[..., 1] - u[..., 1] * w[..., 0])
         ang = []
@@ -211,64 +213,91 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
             x, y = q - p, r - p
             ang.append(np.degrees(np.arccos(np.clip((x * y).sum(-1) / np.sqrt((x * x).sum(-1))
                                                      / np.sqrt((y * y).sum(-1)), -1, 1))))
-        ang = np.min(ang, axis=0)[:, inDs]
-        out = ang.min(1) if ang.shape[1] else np.full(len(X), 90.0)
-        out[~(sgns * area > 0).all(1)] = -1.0
+        ang = np.min(ang, axis=0)
+        start = np.concatenate(([0], np.cumsum(n)[:-1]))
+        inDs = np.concatenate([l[2] for l in L])
+        out = np.minimum.reduceat(np.where(inDs, ang, np.inf), start)
+        out[out == np.inf] = 90.0  # no element of D_h in the star (never for a movable vertex)
+        sgns = np.concatenate([l[3] for l in L])
+        out[~np.logical_and.reduceat(sgns * area > 0, start)] = -1.0
         return out
 
-    def bulges(v, X):
-        """For every row of X (K, 2): does a face of Gamma_h at v, with v moved to X[k], bulge
-        further outside Omega than before smoothing? (Row-independent: X may be any subset.)"""
-        E, E0, E1, cap = local(v)[4:]
-        if not len(E):
+    def bulges(vs, X):
+        """For every row X[k] of vertex vs[k]: does a face of Gamma_h at vs[k], with vs[k] moved
+        to X[k], bulge further outside Omega than before smoothing? (Row-independent.)"""
+        L = [loc[v] for v in vs]
+        F = np.array([len(l[4]) for l in L])
+        if not F.sum():
             return np.zeros(len(X), dtype=bool)
-        A = np.broadcast_to(P[E[:, 0]], (len(X), len(E), 2)).copy()
-        B = np.broadcast_to(P[E[:, 1]], (len(X), len(E), 2)).copy()
-        A[:, E0], B[:, E1] = X[:, None], X[:, None]
-        m = np.maximum(0.0, _face_max(phi, A, B))  # (K, F)
-        return (m > cap).any(1)
+        E = np.concatenate([l[4] for l in L])
+        A, B = P[E[:, 0]], P[E[:, 1]]
+        Xr = np.repeat(X, F, axis=0)
+        E0, E1 = np.concatenate([l[5] for l in L]), np.concatenate([l[6] for l in L])
+        A[E0], B[E1] = Xr[E0], Xr[E1]
+        m = np.maximum(0.0, _face_max(phi, A, B))
+        bad = m > np.concatenate([l[7] for l in L])
+        return np.bincount(np.repeat(np.arange(len(X)), F), weights=bad, minlength=len(X)) > 0
 
+    # Gauss-Seidel in the order of the vertex numbers, run level by level: level(v) = 1 + the
+    # largest level of a movable neighbour numbered before v, so the vertices of one level are
+    # no neighbours (their updates are independent) and each sees its earlier neighbours
+    # updated, its later ones not, as in the sequential sweep; the same moves, batched.
+    loc = {v: local(v) for v in movable}
+    level = {}
+    for v in sorted(movable):
+        level[v] = 1 + max((level[u] for u in nbr[v].tolist() if u < v and u in level), default=-1)
+    levels = [[] for _ in range(1 + max(level.values(), default=-1))]
+    for v in sorted(movable):
+        levels[level[v]].append(v)
+    steps_, pattern_ = np.array(steps, dtype=float), np.array(pattern, dtype=float)
+    dirs8 = np.array([np.array([np.cos(a), np.sin(a)]) for a in np.arange(8) * np.pi / 4])
     done = set()
-    moved = np.zeros(len(P), dtype=int)  # the tick of the last move of each vertex
-    seen = np.full(len(P), -1)           # the tick of the last visit
-    tick = 0
+    dirty = np.ones(len(P), dtype=bool)  # v or a neighbour moved since the last visit of v
     for _ in range(sweeps):
         changed = False
-        for v in sorted(movable):
-            if max(moved[v], moved[nbr[v]].max()) <= seen[v]:
-                continue  # its star is as at the last visit, where v did not move
-            seen[v] = tick
-            nb = P[nbr[v]]
-            r = np.linalg.norm(nb - P[v], axis=1).mean()
-            if v in snapped:  # slide along the tangent of Gamma
-                n = np.array(_grad_np(phi, P[v]))
-                dirs = [np.array([-n[1], n[0]]) / np.linalg.norm(n)]
-                dirs.append(-dirs[0])
-            else:
-                dirs = [np.array([np.cos(a), np.sin(a)]) for a in np.arange(8) * np.pi / 4]
-            cands = [P[v] + s * (nb.mean(0) - P[v]) for s in steps]
-            cands += [P[v] + s * r * d for s in pattern for d in dirs]
-            if v in snapped:
-                cands = [onto_gamma(Y, v) for Y in cands]
-            Y = np.array([P[v]] + cands)
-            q = angles_all(v, Y)
-            ok = np.sign(phi(Y[:, 0], Y[:, 1])) == side[v]
+        for lev in levels:
+            vs = [v for v in lev if dirty[v]]
+            if not vs:
+                continue
+            dirty[vs] = False
+            Ys = []
+            for v in vs:
+                nb = P[nbr[v]]
+                r = np.linalg.norm(nb - P[v], axis=1).mean()
+                if v in snapped:  # slide along the tangent of Gamma
+                    n = np.array(_grad_np(phi, P[v]))
+                    t = np.array([-n[1], n[0]]) / np.linalg.norm(n)
+                    dirs = np.array([t, -t])
+                else:
+                    dirs = dirs8
+                cands = np.vstack((P[v] + steps_[:, None] * (nb.mean(0) - P[v]),
+                                   (P[v] + (pattern_ * r)[:, None, None] * dirs).reshape(-1, 2)))
+                if v in snapped:
+                    cands = [onto_gamma(Y, v) for Y in cands]
+                Ys.append(np.vstack((P[v], cands)))
+            k = np.array([len(Y) for Y in Ys])
+            row = np.repeat(np.arange(len(vs)), k)  # the vertex (index in vs) of each row
+            first = np.concatenate(([0], np.cumsum(k)[:-1]))
+            Y = np.concatenate(Ys)
+            q = angles(vs, Ys)
+            ok = np.sign(phi(Y[:, 0], Y[:, 1])) == side[np.array(vs)[row]]
             # the bulge only for the rows that could be chosen (q[k] > q[0] + 1e-9, ok[k]): the
             # others never are. Row 0 (P[v]) never bulges: every accepted position was checked.
-            k = np.flatnonzero(ok & (q > q[0] + 1e-9))
-            k = k[k > 0]
+            k = np.flatnonzero(ok & (q > q[first][row] + 1e-9))
+            k = k[k != first[row[k]]]
             if len(k):
-                q[k[bulges(v, Y[k])]] = -1.0
-            best, X = q[0], None
-            for k in range(1, len(Y)):
-                if q[k] > best + 1e-9 and ok[k]:
-                    best, X = q[k], Y[k]
-            if X is not None:
-                P[v] = X
-                done.add(v)
-                changed = True
-                tick += 1
-                moved[v] = tick
+                q[k[bulges([vs[i] for i in row[k]], Y[k])]] = -1.0
+            for i, v in enumerate(vs):
+                best, X = q[first[i]], None
+                for j in range(first[i] + 1, first[i] + len(Ys[i])):
+                    if q[j] > best + 1e-9 and ok[j]:
+                        best, X = q[j], Y[j]
+                if X is not None:
+                    P[v] = X
+                    done.add(v)
+                    changed = True
+                    dirty[v] = True
+                    dirty[nbr[v]] = True
         if not changed:
             break
     mesh.ngmesh.Coordinates()[:] = P
