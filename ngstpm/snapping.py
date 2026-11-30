@@ -133,7 +133,7 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
 
 
 def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0.3, 0.1, 0.03),
-           inside=1e-8):
+           inside=1e-8, snapped=None):
     """Smart Laplacian smoothing around a snapped mesh: the vertices within `rings` edges of a
     vertex moved by the snap (positions P0 before it), and not moved themselves, go towards the
     centroid of their neighbours (the fractions `steps` of the way are tried) when that raises
@@ -148,11 +148,13 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     steps, a pattern search is tried: the fractions `pattern` of the mean neighbour distance
     along the tangent of Gamma (snapped vertices) or in 8 directions (the others). Gauss-Seidel sweeps
     until no vertex moves, at most `sweeps` of them (a cap: the smoother usually does not
-    converge before it). The mesh is modified in place; returns (the new Mesh, number of
-    smoothed vertices)."""
+    converge before it). snapped: the vertices treated as snapped (default: those moved from
+    P0). The mesh is modified in place; returns (the new Mesh, number of smoothed vertices)."""
     P, tris = _arrays(mesh)
     sgn = np.sign(_quality(P0, tris)[0])
-    snapped = set(np.flatnonzero(np.linalg.norm(P - P0, axis=1) > 0).tolist())
+    if snapped is None:
+        snapped = np.flatnonzero(np.linalg.norm(P - P0, axis=1) > 0)
+    snapped = set(np.asarray(sorted(snapped), dtype=int).tolist())
     E = _edges(tris)
     E2 = np.vstack((E, E[:, ::-1]))
     E2 = E2[np.lexsort((E2[:, 1], E2[:, 0]))]
@@ -304,6 +306,46 @@ def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
     return Mesh(mesh.ngmesh.Copy()), b, int(moved.sum()), inverted
 
 
+def retry_refused(mesh, phi, edges, snapped, min_angle=10.0, inside=1e-8):
+    """Retry the cut edges refused by snap_closest on a smoothed mesh, where the neighbours have
+    made room: as in snap_closest, the endpoint nearer to Gamma moves onto Gamma (then inside
+    into Omega), else the other one; an endpoint already in snapped is not moved (it holds
+    another cut edge), and a move is refused if an element of its star inverts or an element of
+    D_h in its star gets an angle below min(min_angle, the minimum angle of D_h there before);
+    the elements outside D_h are not guarded (smooth has already squeezed them). Edges no longer cut are dropped. The
+    mesh is modified in place; returns (the new Mesh, the moved vertices, the edges still
+    refused)."""
+    P, tris = _arrays(mesh)
+    sgn = np.sign(_quality(P, tris)[0])
+    star = _star(tris, len(P))
+    moved, left = [], []
+    for e in edges:
+        val = np.asarray(phi(P[list(e), 0], P[list(e), 1]), dtype=float)
+        if val[0] * val[1] >= 0:
+            continue
+        T = {v: _project(phi, P[v]) for v in e}
+        for v in sorted(e, key=lambda v: np.linalg.norm(T[v] - P[v])):
+            if v in snapped or v in moved:
+                continue
+            n = np.array(_grad_np(phi, T[v]))
+            Q = P.copy()
+            Q[v] = T[v] - inside * n / np.linalg.norm(n)
+            st = star(v)
+            area, ang = _quality(Q, tris[st])
+            ang0 = _quality(P, tris[st])[1]
+            in0 = (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris[st]].all(1)
+            in1 = (np.asarray(phi(Q[:, 0], Q[:, 1])) < 0)[tris[st]].all(1)
+            floor = min(min_angle, ang0[in0].min() if in0.any() else 90.0)
+            if (sgn[st] * area > 0).all() and (ang[in1] >= floor - 1e-12).all():
+                P = Q
+                moved.append(v)
+                break
+        else:
+            left.append(e)
+    mesh.ngmesh.Coordinates()[:] = P
+    return Mesh(mesh.ngmesh.Copy()), moved, left
+
+
 def check(mesh, phi, exempt=(), npts=17):
     """Acceptance numbers of a mesh for D_h = {phi < 0 at all vertices}: (number of inverted
     elements, min angle (deg) over D_h, max phi on the faces of Gamma_h (_face_max), max |phi| at
@@ -393,7 +435,8 @@ def _grad_np(phi, X, d=1e-7):
 
 def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
     """Mesh snapping of a background mesh to Omega = {phi < 0}: snap_closest (guard min_angle,
-    degrees), then tuck (Gamma_h inside Omega), then smooth. phi: a callable phi(X, Y) that
+    degrees), then tuck (Gamma_h inside Omega), then smooth; if cut edges were refused and
+    do_smooth, they are retried on the smoothed mesh (retry_refused), then tuck and smooth again. phi: a callable phi(X, Y) that
     accepts both numpy arrays and the ngsolve coordinates x, y, negative inside, smooth with
     grad phi != 0 near Gamma; it need not be a distance. Warns when h kappa_max > 0.75 (the 30-degree bound on the angles of D_h is
     claimed only below); raises RuntimeError if tuck leaves Gamma_h outside Omega or inverts
@@ -410,16 +453,36 @@ def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
                       "D_h is not guaranteed")
     refused_edges = mesh.refused_edges
     off = {v for e in refused_edges for v in e}  # the vertices of refused cut edges
-    if do_tuck:
+    snapped = set(np.flatnonzero((mesh.ngmesh.Coordinates() != P0).any(1)).tolist())
+
+    def tuck_step(mesh):
         P1 = mesh.ngmesh.Coordinates().copy()
         mesh, b, m, inv = tuck(mesh, phi)
         print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
         if b > 0 or inv:
             raise RuntimeError(f"tuck left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
-        off |= set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)))
+        t = set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)).tolist())
+        off.update(t)
+        snapped.update(t)
+        return mesh
+
+    if do_tuck:
+        mesh = tuck_step(mesh)
     if do_smooth:
-        mesh, m = smooth(mesh, phi, P0)
+        mesh, m = smooth(mesh, phi, P0, snapped=snapped)
         print(f"smooth: {m} vertices moved", flush=True)
+        if refused_edges:
+            mesh, again, refused_edges = retry_refused(mesh, phi, refused_edges, snapped, min_angle)
+            print(f"retry_refused: {len(again)} vertices moved, {len(refused_edges)} cut edges still refused",
+                  flush=True)
+            if again:
+                snapped.update(again)
+                off -= set(again)
+                off -= {v for v in list(off) if v not in snapped and not any(v in e for e in refused_edges)}
+                if do_tuck:
+                    mesh = tuck_step(mesh)
+                mesh, m = smooth(mesh, phi, P0, snapped=snapped)
+                print(f"smooth: {m} vertices moved", flush=True)
     mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)
     mesh.refused_edges = refused_edges
     mesh.h_kappa = hk

@@ -148,7 +148,7 @@ def test_snap_smooth_tuck_acceptance(case, h):
     assert angle >= 30 or mesh.h_kappa > 0.75  # claimed only where h resolves the curvature
     assert dense_bulge(mesh, phi) <= 0  # 17 samples per face missed +2.8e-6 on kidney h = 0.1
     refused = eg.snap_closest(eg.load_mesh(f"structured:{h}"), phi)[2]
-    assert len(mesh.refused_edges) == refused  # the exempt set is what snap and tuck did
+    assert len(mesh.refused_edges) <= refused  # those still refused after the retry
     P = mesh.ngmesh.Coordinates()
     tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
     V = np.unique(eg._gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)))
@@ -180,3 +180,17 @@ def test_mesh_snapping_any_phi():
     inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
     assert mesh.h_kappa < 0.75 and inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
     assert dense_bulge(mesh, phi) <= 0
+
+
+@pytest.mark.parametrize("case, h", [("disk", "0.05"), ("disk", "0.025"), ("kidney", "0.025")])
+def test_mesh_snapping_retries_refused_edges(case, h):
+    """The cut edges snap_closest refuses on these structured grids (4, 8, 3) are snapped on the
+    retry after smoothing: every vertex of Gamma_h on Gamma but the tucked ones (|phi| there
+    <= 1e-7 for the disk, no tuck), and the acceptance numbers still hold."""
+    phi = EXAMPLES[es.CASES[case]]
+    mesh, D = ngstpm.mesh_snapping(eg.load_mesh(f"structured:{h}"), phi)
+    assert mesh.refused_edges == []
+    inverted, angle, bulge, on, every = eg.check(mesh, phi, mesh.off_gamma)
+    assert inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
+    if case == "disk":
+        assert every < 1e-7
