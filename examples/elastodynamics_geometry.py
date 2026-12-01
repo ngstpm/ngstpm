@@ -19,7 +19,7 @@ from netgen.meshing import MeshPoint, Pnt, PointId
 from ngsolve import Mesh, VOL
 from ngstpm import boundary_facets, transfer_paths
 from ngstpm.snapping import (_arrays, _edges, _face_max, _gamma_h_faces, _grad_np, _quality,  # noqa: F401
-                             _star, check, h_kappa, mesh_snapping, smooth, snap_closest, tuck)
+                             _star, check, h_kappa, inset, mesh_snapping, smooth, snap_closest)
 
 
 def offsets(mesh, phi, D, npts=5):
@@ -144,10 +144,10 @@ def domain(case, mesh, variant):
 def snapped(case, mesh, variant):
     """(mesh, phi, D) of a snapping variant "snap:alpha" (from the unpruned D_h) or "psnap:alpha"
     (from the pruned one), "closest:angle" (snap_closest), "pclosest:angle" (then pruned),
-    "sclosest:angle" (snap_closest, then smooth), "tclosest:angle" (snap_closest, then tuck:
-    Gamma_h inside Omega), "tsclosest:angle" (snap_closest, tuck, then smooth, which keeps the
-    tucked vertices at their depth and Gamma_h inside Omega, and repairs the angles the tuck
-    cost; this order since 54f2645, before it was snap_closest, smooth, then tuck); other
+    "sclosest:angle" (snap_closest, then smooth), "tclosest:angle" (snap_closest, then inset:
+    Gamma_h inside Omega), "tsclosest:angle" (snap_closest, inset, then smooth, which keeps the
+    inset vertices at their depth and Gamma_h inside Omega, and repairs the angles the inset
+    cost; this order since 54f2645, before it was snap_closest, smooth, then inset); other
     variants as domain() on the unchanged mesh. The mesh carries off_gamma, the vertices of
     Gamma_h allowed off Gamma (empty but for the closest variants), for check(), and h_kappa
     (h_kappa() after the snap; None but for the closest variants). The closest variants warn
@@ -156,7 +156,7 @@ def snapped(case, mesh, variant):
     name, _, c = variant.partition(":")
     if name in ("closest", "pclosest", "sclosest", "tclosest", "tsclosest"):
         mesh, _ = mesh_snapping(mesh, es.EXAMPLES[es.CASES[case]], float(c) if c else 10.0,
-                                do_tuck=name in ("tclosest", "tsclosest"),
+                                do_inset=name in ("tclosest", "tsclosest"),
                                 do_smooth=name in ("sclosest", "tsclosest"))
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
     if name not in ("snap", "psnap"):
