@@ -30,13 +30,12 @@ adds xi in P_0 (local) and rho in P_0 (global, the element means of tr sigma) wi
 <uhat . n, r>_dK; its pressure is -tr(sigma)/3. All but uhat, rho and the dofs of the elements
 owning interface faces (made global: the coupling rows read them) are condensed.
 
-Coupling (ngsolve-tpm coupling.py): both interface triangulations are mapped to the parameter
-plane of Sigma, t = (x, theta/2 pi) (vertices only; t affine on each face, the angle unwrapped
-per face), the fluid and solid parameter triangles (the solid ones shifted by -1, 0, 1 across the
-seam) are intersected by convex clipping and the polygons fan-triangulated, with a rule of order
-2k + 2 on each triangle. A point t gives xbar = (t_1, R cos 2 pi t_2, R sin 2 pi t_2), and the
-face points x_F, x_S with the same barycentric coordinates; the paths are the segments
-xbar -> x_i. The uhat rows of the interface faces are replaced by, with nu = -e_r:
+Coupling (the rows of ngsolve-tpm coupling.py on ngstpm's pairing): the paths are the quasi-normal
+transfer paths of phi = |(y, z)| - R (fluid) and -phi (solid), radial segments x_i -> xbar;
+pair() builds the common subdivision of Sigma and I.points the rule of order 2k + 2 on its pieces,
+on the fluid faces (traction rows) and on the solid faces (kinematic rows), with the partner x'
+whose path ends at the same xbar. The uhat rows of the interface faces are replaced by, with
+nu = -e_r at xbar:
 
   traction (fluid faces):   -sigma_F(xbar) nu - tau_F (u_F - uhat_F)(x_F)
                             + sigma_S(xbar) nu - tau_S (u_S - uhat_S)(x_S) = 0,
@@ -49,10 +48,12 @@ of the extended solid displacement uhat_S + TP_S at the points xbar.
 Time stepping: Crank-Nicolson fluid from the first step (a_F(0) = 0 is exact here: zero data and
 p_in(0) = p_in'(0) = 0), Newmark(1/4, 1/2) solid, one factorisation (UMFPACK).
 
-Why not ngstpm's pair / I.ds: on these meshes pair raises at the open rims x = 0, L ("unpaired
-piece of Gamma_h^1", paths missing by more than the gap tolerance, at h = 0.25 / 0.18 and at
-0.5 / 0.25), and its pieces are not those of the parameter-plane clipping, so the coupling of the
-shipped run is reproduced here as it was assembled (numpy, per fluid face / solid face patch).
+The rows are assembled in numpy at the points of I.points, not with I.ds: they replace the uhat
+rows of the interface faces of the two condensed matrices. ngsolve-tpm's pairing (the fluid and
+solid faces mapped to the parameter plane (x, theta/2 pi) and clipped there; xbar the image of
+the parameter point, not the radial projection) gives other pieces and paths: on the coarse
+tubes of tests/test_hemodynamics_3d.py (L = 1, h 0.5 / 0.25, three steps) the samples differ by
+1e-5 - 1.3e-4 (pressure, |u_F|) and 1.5e-3 - 8.4e-3 (solid u_y, von Mises) relative l2, k = 1, 2.
 
 Differences from MATLAB (unfitted-hdg; this run follows ngsolve-tpm, the run of the figure):
 - tau_S = mu_S (MATLAB: tau = 1, LinearElasticityMatrices.m:45, 105) and tau_F = mu_F.
@@ -73,10 +74,12 @@ import time
 import numpy as np
 import scipy.sparse as sp
 from ngsolve import (BND, CF, COUPLING_TYPE, VOL, BilinearForm, ElementId, FacetFESpace, FESpace, GridFunction, Id,
-                     IfPos, InnerProduct, IntegrationRule, L2, LinearForm, MatrixValued, Mesh, Norm, NodeId,
-                     FACET, Parameter, TaskManager, Trace, TRIG, VectorFacetFESpace, VectorL2, VTKOutput, cos, dx,
+                     IfPos, InnerProduct, L2, LinearForm, MatrixValued, Mesh, Norm, NodeId,
+                     FACET, Parameter, TaskManager, Trace, VectorFacetFESpace, VectorL2, VTKOutput, cos, dx,
                      Grad, pi, specialcf, sqrt, x, y, z)
 from ngsolve.la import SparseMatrixd
+
+from ngstpm import pair, transfer_paths
 
 L, R, THICK = 5.0, 0.5, 0.1
 RHO_F, MU_F = 1.0, 0.035
@@ -520,108 +523,6 @@ class Side:
                     self.fes.SetCouplingType(dof, COUPLING_TYPE.WIREBASKET_DOF)
 
 
-# ---- the parameter-plane pairing (ngsolve-tpm coupling.py: _param_tris, _groups_3d) ------------
-
-def parameter(X):
-    """t = (x, theta/2 pi) of points X (..., 3), theta in [0, 2 pi)."""
-    X = np.asarray(X)
-    return np.stack([X[..., 0], (np.arctan2(X[..., 2], X[..., 1]) / (2 * np.pi)) % 1.0], -1)
-
-
-def point(t):
-    th = 2 * np.pi * np.asarray(t, float)[..., 1]
-    return np.stack([np.asarray(t, float)[..., 0], R * np.cos(th), R * np.sin(th)], -1)
-
-
-def _area2(p):
-    return 0.5 * ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]))
-
-
-def _clip(poly, tri):
-    """Sutherland-Hodgman: the convex polygon poly clipped by the triangle tri (both ccw)."""
-    out = [np.asarray(p, float) for p in poly]
-    for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
-        if not out:
-            break
-        e = b - a
-        inside = [e[0] * (p[1] - a[1]) - e[1] * (p[0] - a[0]) >= -1e-14 for p in out]
-        new = []
-        for i in range(len(out)):
-            p, q = out[i], out[(i + 1) % len(out)]
-            ip, iq = inside[i], inside[(i + 1) % len(out)]
-            if ip:
-                new.append(p)
-            if ip != iq:
-                cp = e[0] * (p[1] - a[1]) - e[1] * (p[0] - a[0])
-                cq = e[0] * (q[1] - a[1]) - e[1] * (q[0] - a[0])
-                new.append(p + (q - p) * cp / (cp - cq))
-        out = new
-    return out
-
-
-def _bary(tri, P):
-    T = np.column_stack([tri[1] - tri[0], tri[2] - tri[0]])
-    l12 = np.linalg.solve(T, (np.asarray(P) - tri[0]).T).T
-    return np.column_stack([1 - l12.sum(1), l12])
-
-
-def _param_tris(side):
-    """[(be, parameter triangle (ccw, angle unwrapped about vertex 0), vertices, area)]."""
-    out = []
-    for be, V in side.faces:
-        P = np.array([parameter(v) for v in V])
-        for i in (1, 2):
-            while P[i, 1] - P[0, 1] > 0.5:
-                P[i, 1] -= 1.0
-            while P[0, 1] - P[i, 1] > 0.5:
-                P[i, 1] += 1.0
-        if _area2(P) < 0:
-            P, V = P[[0, 2, 1]], V[[0, 2, 1]]
-        out.append((be, P, V, 0.5 * np.linalg.norm(np.cross(V[1] - V[0], V[2] - V[0]))))
-    return out
-
-
-def patches(F, S, k):
-    """The common subdivision of Sigma: one dict per (fluid face, solid face) patch with the
-    quadrature points xbar, the normal nu = -e_r (into the fluid), the face points x_F, x_S and
-    the weights w_F, w_S on the two faces; and the fraction of each fluid face covered."""
-    tF, tS = _param_tris(F), _param_tris(S)
-    solid = [(be, P + np.array([0.0, s]), V, a) for be, P, V, a in tS for s in (-1.0, 0.0, 1.0)]
-    bb = np.array([[P[:, 0].min(), P[:, 0].max(), P[:, 1].min(), P[:, 1].max()] for _, P, _, _ in solid])
-    ir = IntegrationRule(TRIG, 2 * k + 2)
-    rxi = np.array([[ip.point[0], ip.point[1]] for ip in ir])
-    rw = np.array([ip.weight for ip in ir])                   # reference area 1/2
-    groups, coverage = [], []
-    for beF, PF, VF, aF in tF:
-        cand = np.nonzero((bb[:, 1] > PF[:, 0].min() - 1e-12) & (bb[:, 0] < PF[:, 0].max() + 1e-12)
-                          & (bb[:, 3] > PF[:, 1].min() - 1e-12) & (bb[:, 2] < PF[:, 1].max() + 1e-12))[0]
-        AF, covered = _area2(PF), 0.0
-        for c in cand:
-            beS, PS, VS, aS = solid[c]
-            poly = _clip(list(PF), PS)
-            if len(poly) < 3:
-                continue
-            AS = _area2(PS)
-            ts, ws = [], []
-            for i in range(1, len(poly) - 1):
-                tri = np.array([poly[0], poly[i], poly[i + 1]])
-                at = _area2(tri)
-                if at <= 1e-14 * AF:
-                    continue
-                covered += at
-                ts.append(tri[0] + rxi[:, :1] * (tri[1] - tri[0]) + rxi[:, 1:] * (tri[2] - tri[0]))
-                ws.append(2 * rw * at)
-            if not ts:
-                continue
-            t, w = np.vstack(ts), np.concatenate(ws)
-            th = 2 * np.pi * t[:, 1]
-            groups.append(dict(beF=beF, beS=beS, xbar=point(t),
-                               nu=-np.stack([np.zeros_like(th), np.cos(th), np.sin(th)], -1),
-                               xF=_bary(PF, t) @ VF, wF=w / AF * aF, xS=_bary(PS, t) @ VS, wS=w / AS * aS))
-        coverage.append(covered / AF)
-    return groups, np.array(coverage)
-
-
 # ---- the coupled run (ngsolve-tpm coupling.py: TPMFluidStructure, TransientTPMFluidStructure) --
 
 class TubeFSI:
@@ -635,7 +536,9 @@ class TubeFSI:
         for side in (self.F, self.S):
             side.promote()
         self.k, self.dt, self.t, self.steps = k, dt, 0.0, 0
-        self.groups, self.coverage = patches(self.F, self.S, k)
+        phi = lambda X, Y, Z: sqrt(Y * Y + Z * Z) - R
+        self.I = pair(transfer_paths(mF, phi, facets=mF.Boundaries("interface")),
+                      transfer_paths(mS, lambda X, Y, Z: -phi(X, Y, Z), facets=mS.Boundaries("interface")))
         self._coupling()
         self._factor()
         nF, nS = self.fluid.fes.ndof, self.solid.fes.ndof
@@ -647,7 +550,9 @@ class TubeFSI:
     def _coupling(self):
         """Matrices of the traction rows (T1) and of the fluid / solid parts of the kinematic rows
         (T2F, T2S); D2 (the kinematic data on the points xbar, point-major) and E (the extended
-        solid displacement uhat_S + TP_S at xbar). Columns: fluid dofs, then solid dofs."""
+        solid displacement uhat_S + TP_S at xbar); the fraction of each fluid face covered by the
+        pieces. Columns: fluid dofs, then solid dofs. The traction rows on the rule of the pieces of
+        the fluid faces, the kinematic rows on that of the solid faces (I.points, order 2k + 2)."""
         F, S = self.F, self.S
         nF = self.fluid.fes.ndof
         n = nF + self.solid.fes.ndof
@@ -665,41 +570,53 @@ class TubeFSI:
             m = xbar - x_i
             return sum(w * side.grad_u_m(K, xbar + eta * (x_i - xbar), m) for eta, w in zip(xp, wp))
 
-        for g in self.groups:
-            xbar, nu, xF, xS = g["xbar"], g["nu"], g["xF"], g["xS"]
-            Q = len(xbar)
-            KF, KS = F.owner[g["beF"]], S.owner[g["beS"]]
-            LF, LS = F.layout(KF)[0], S.layout(KS)[0]
-            phiF, fdF, uhF = F.facet(g["beF"], xF)
-            phiS, fdS, uhS = S.facet(g["beS"], xS)
-            colsF, colsS = np.concatenate([LF, fdF]), nF + np.concatenate([LS, fdS])
-            sigF, sigS = F.fields(KF, xbar)[0], S.fields(KS, xbar)[0]
-            uF, uS = F.fields(KF, xF)[1], S.fields(KS, xS)[1]
-            # traction, n_F = -nu, n_S = nu
-            opF = np.concatenate([-np.einsum("qcjl,qj->qcl", sigF, nu) - F.tau * uF, F.tau * uhF], axis=2)
-            opS = np.concatenate([np.einsum("qcjl,qj->qcl", sigS, nu) - S.tau * uS, S.tau * uhS], axis=2)
-            tw = g["wF"][:, None] * phiF
-            rowsT1 = fdF.reshape(3, -1)
-            for op, cols in ((opF, colsF), (opS, colsS)):
-                vals = np.einsum("qi,qcm->cim", tw, op)
-                blocks["T1"].append(trip(rowsT1.ravel(), cols, vals.reshape(-1, len(cols))))
-            # kinematic
-            opF2 = np.concatenate([path(F, KF, xF, xbar), uhF], axis=2)
-            opS2 = np.concatenate([path(S, KS, xS, xbar), uhS], axis=2)
-            sw = g["wS"][:, None] * phiS
-            rowsT2 = nF + fdS.reshape(3, -1)
-            for key, op, cols in (("T2F", opF2, colsF), ("T2S", opS2, colsS)):
-                vals = np.einsum("qi,qcm->cim", sw, op)
-                blocks[key].append(trip(rowsT2.ravel(), cols, vals.reshape(-1, len(cols))))
-            pc = npt + np.arange(Q)[:, None] * 3 + np.arange(3)[None, :]
-            shape = (3, rowsT2.shape[1], Q)
-            D2.append((np.broadcast_to(rowsT2[:, :, None], shape).ravel(),
-                       np.broadcast_to(pc.T[:, None, :], shape).ravel(),
-                       np.broadcast_to(sw.T[None, :, :], shape).ravel()))
-            E.append((np.broadcast_to(pc[:, :, None], opS2.shape).ravel(),
-                      np.broadcast_to(colsS[None, None, :], opS2.shape).ravel(), opS2.ravel()))
-            xbars.append(xbar)
-            npt += Q * 3
+        bnd = [{be.faces[0].nr: be.nr for be in side.mesh.Elements(BND)} for side in (F, S)]
+        covered = dict.fromkeys([be for be, _ in F.faces], 0.0)
+        for i in (1, 2):                                      # traction (fluid), kinematic (solid)
+            P = self.I.points(i, 2 * self.k + 2)
+            order = np.argsort(P.seg, kind="stable")
+            for q in np.split(order, np.flatnonzero(np.diff(P.seg[order])) + 1):
+                own, partner = (bnd[i - 1][P.facet[q[0]]], P.x[q]), (bnd[2 - i][P.pfacet[q[0]]], P.xp[q])
+                (beF, xF), (beS, xS) = (own, partner) if i == 1 else (partner, own)
+                xbar, w, Q = P.xbar[q], P.weight[q], len(q)
+                nu = -xbar * np.array([0.0, 1.0, 1.0]) / np.hypot(xbar[:, 1], xbar[:, 2])[:, None]
+                KF, KS = F.owner[beF], S.owner[beS]
+                LF, LS = F.layout(KF)[0], S.layout(KS)[0]
+                phiF, fdF, uhF = F.facet(beF, xF)
+                phiS, fdS, uhS = S.facet(beS, xS)
+                colsF, colsS = np.concatenate([LF, fdF]), nF + np.concatenate([LS, fdS])
+                if i == 1:
+                    # traction, n_F = -nu, n_S = nu
+                    sigF, sigS = F.fields(KF, xbar)[0], S.fields(KS, xbar)[0]
+                    uF, uS = F.fields(KF, xF)[1], S.fields(KS, xS)[1]
+                    opF = np.concatenate([-np.einsum("qcjl,qj->qcl", sigF, nu) - F.tau * uF, F.tau * uhF], axis=2)
+                    opS = np.concatenate([np.einsum("qcjl,qj->qcl", sigS, nu) - S.tau * uS, S.tau * uhS], axis=2)
+                    tw = w[:, None] * phiF
+                    rowsT1 = fdF.reshape(3, -1)
+                    for op, cols in ((opF, colsF), (opS, colsS)):
+                        vals = np.einsum("qi,qcm->cim", tw, op)
+                        blocks["T1"].append(trip(rowsT1.ravel(), cols, vals.reshape(-1, len(cols))))
+                    covered[beF] += w.sum()
+                    continue
+                # kinematic
+                opF2 = np.concatenate([path(F, KF, xF, xbar), uhF], axis=2)
+                opS2 = np.concatenate([path(S, KS, xS, xbar), uhS], axis=2)
+                sw = w[:, None] * phiS
+                rowsT2 = nF + fdS.reshape(3, -1)
+                for key, op, cols in (("T2F", opF2, colsF), ("T2S", opS2, colsS)):
+                    vals = np.einsum("qi,qcm->cim", sw, op)
+                    blocks[key].append(trip(rowsT2.ravel(), cols, vals.reshape(-1, len(cols))))
+                pc = npt + np.arange(Q)[:, None] * 3 + np.arange(3)[None, :]
+                shape = (3, rowsT2.shape[1], Q)
+                D2.append((np.broadcast_to(rowsT2[:, :, None], shape).ravel(),
+                           np.broadcast_to(pc.T[:, None, :], shape).ravel(),
+                           np.broadcast_to(sw.T[None, :, :], shape).ravel()))
+                E.append((np.broadcast_to(pc[:, :, None], opS2.shape).ravel(),
+                          np.broadcast_to(colsS[None, None, :], opS2.shape).ravel(), opS2.ravel()))
+                xbars.append(xbar)
+                npt += Q * 3
+        self.coverage = np.array([covered[be] / (0.5 * np.linalg.norm(np.cross(V[1] - V[0], V[2] - V[0])))
+                                  for be, V in F.faces])
 
         def assemble(parts, shape):
             return sp.csr_matrix((np.concatenate([p[2] for p in parts]),
