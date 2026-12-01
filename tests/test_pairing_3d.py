@@ -42,6 +42,7 @@ netgen 0.2 folds (faces with n_F . sigma < 0: 1 on side 1, 3 on side 2), netgen
 """
 
 from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -107,8 +108,10 @@ def tri_area(P):
     return 0.5 * np.linalg.norm(np.cross(P[..., 1, :] - P[..., 0, :], P[..., 2, :] - P[..., 0, :]), axis=-1)
 
 
-def check(I, p1, p2):
-    """The checks of the pairing in 3D; returns the numbers (see the asserts)."""
+def check(I, p1, p2, area_atol=1e-15):
+    """The checks of the pairing in 3D; returns the numbers (see the asserts).
+    area_atol: the pieces' triangles (and rule weights) against the pieces' areas,
+    per segment."""
     paths = (p1, p2)
     fd = [face_data(p.mesh, p.facets) for p in paths]
     h = max(np.mean([np.linalg.norm(np.roll(P, -1, 0) - P, axis=1).mean() for P in d.values()]) for d in fd)
@@ -132,14 +135,14 @@ def check(I, p1, p2):
         onface = max(onface, np.abs(Xr - X).max())
         a = np.zeros(n)
         np.add.at(a, seg, tri_area(X))
-        assert np.allclose(a, S.area[:, i], rtol=1e-12, atol=1e-15)
+        assert np.allclose(a, S.area[:, i], rtol=1e-12, atol=area_atol)
     over = par = 0.0
     for side in (1, 2):
         i, j = side - 1, 2 - side
         R = I._rule(side, 6)
         w = np.zeros(n)
         np.add.at(w, R["seg"], R["weight"])
-        assert np.allclose(w, S.area[:, i], rtol=1e-12, atol=1e-15)   # weights: the pieces' areas
+        assert np.allclose(w, S.area[:, i], rtol=1e-12, atol=area_atol)   # weights: the pieces' areas
         assert np.all(R["el"] == S.el[R["seg"], i]) and np.all(R["pel"] == S.el[R["seg"], j])
         G = np.array([fd[j][S.facet[s, j]] for s in R["seg"]])
         # x' in the reference coordinates of F', and how far outside F'
@@ -313,6 +316,26 @@ def test_open_surface(h1, h2):
         r = check(I, a, b)
         assert_pairing(r, sliver=10 * MERGE_TOL, side_tiling=1e-10)
         assert np.all(I.segments().m == 1)
+        assert r["over"] < 0.01
+
+
+def test_coplanar_rims():
+    """Open tube 0 < x < 5, r = 0.5, meshed on its own by each side, both meshes
+    symmetric under y -> -y, z -> -z, y <-> z (tests/data: fluid h 0.25, interface
+    vertices on Gamma; solid tube h 0.18, inner radius 0.516, Gamma outside it; the
+    3D hemodynamics run of the applied paper). Both rims lie in the planes x = 0, 5,
+    so in a chart a rim edge of one side lies on the line of a rim edge of the other:
+    Clip saw round-off signs at its ends and Meet put a crossing anywhere on it (a
+    piece paired with the wrong neighbour, x' 0.053 outside F' at x = 5). Edges of
+    both sides also lie in the symmetry planes: there the pieces' fans fold by up to
+    1.5e-12 of the reference triangle (measured; 3.5e-13 per segment), within a
+    sliver MERGE_TOL h^2 (h = 0.25)."""
+    data = Path(__file__).parent / "data"
+    p1, p2 = two_mesh_paths(Mesh(str(data / "tube_fluid.vol.gz")), Mesh(str(data / "tube_solid.vol.gz")),
+                            phi=lambda X, Y, Z: sqrt(Y * Y + Z * Z) - 0.5)
+    for a, b in ((p1, p2), (p2, p1)):
+        r = check(pair(a, b), a, b, area_atol=MERGE_TOL * 0.25 ** 2)
+        assert_pairing(r, sliver=10 * MERGE_TOL, side_tiling=1e-10)
         assert r["over"] < 0.01
 
 

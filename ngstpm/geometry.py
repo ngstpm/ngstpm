@@ -2,8 +2,8 @@
 
 import numpy as np
 from netgen.libngpy._meshing import NgException
-from ngsolve import (BND, CF, BitArray, CoefficientFunction, Compress, ElementId, FacetFESpace, GridFunction, Mesh,
-                     Parameter, VOL, dx, x, y, z)
+from ngsolve import (BND, CF, FACET, BitArray, CoefficientFunction, Compress, ElementId, FacetFESpace, GridFunction, Mesh,
+                     NodeId, Parameter, VOL, dx, x, y, z)
 from ngsolve.comp import Region
 
 
@@ -25,11 +25,16 @@ def unfitted_domain(mesh, phi, side=1, max_normal_deviation=None):
     if side not in (1, 2):
         raise ValueError(f"side must be 1 ({{phi < 0}}) or 2 ({{phi > 0}}), not {side!r}")
     sign = 1 if side == 1 else -1
-    vals = _vertex_values(mesh, phi)
-    inner = BitArray(mesh.ne)
-    inner.Clear()
-    for el in mesh.Elements(VOL):
-        inner[el.nr] = all(sign * vals[v.nr] < 0 for v in el.vertices)
+    vals = np.asarray(_vertex_values(mesh, phi), dtype=float)
+    V = _element_vertices(mesh)
+    if V is None:
+        inner = BitArray(mesh.ne)
+        inner.Clear()
+        for el in mesh.Elements(VOL):
+            inner[el.nr] = all(sign * vals[v.nr] < 0 for v in el.vertices)
+    else:
+        nodes, used = V
+        inner = BitArray(((sign * vals[nodes] < 0) | ~used).all(1).tolist())
     if max_normal_deviation is not None:
         inner = prune_infeasible_elements(mesh, inner, phi, side, max_normal_deviation)
     return (inner, *boundary_facets(mesh, inner))
@@ -110,7 +115,28 @@ def _vertex_values(mesh, phi):
     if hasattr(phi, "closest"):
         return phi.signed_distance(np.array([v.point for v in mesh.vertices]))
     p = phi(*(x, y, z)[:mesh.dim])
-    return [p(mesh(*v.point)) for v in mesh.vertices]
+    X = mesh.ngmesh.Coordinates()
+    # one call is bitwise equal to the loop only on first-order triangle meshes and for a phi
+    # without a GridFunction (otherwise the point search may pick another element): one by one
+    if len(X) != mesh.nv or mesh.dim != 2 or not (mesh.ngmesh.Elements2D().NumPy()["np"] == 3).all() \
+            or isinstance(p, GridFunction) or "gridfunction" in str(p).lower():
+        return [p(mesh(*v.point)) for v in mesh.vertices]
+    return list(np.asarray(p(mesh(*X[:, :mesh.dim].T))).reshape(-1))  # the vertices in one call
+
+
+_VERTICES = {2: {3: 3, 4: 4}, 3: {4: 4, 5: 5, 6: 6, 8: 8}}  # first-order element: node count = vertex count
+
+
+def _element_vertices(mesh):
+    """(nodes (ne, 8), used (ne, 8)): the vertex numbers of the elements (VOL, in element
+    order), used marking the entries that are vertices; None unless every element is of
+    first order (its nodes are its vertices)."""
+    E = (mesh.ngmesh.Elements2D() if mesh.dim == 2 else mesh.ngmesh.Elements3D()).NumPy()
+    if len(E) != mesh.ne or len(mesh.ngmesh.Coordinates()) != mesh.nv \
+            or not np.isin(E["np"], list(_VERTICES[mesh.dim])).all():
+        return None
+    used = np.arange(E["nodes"].shape[1])[None, :] < E["np"][:, None]
+    return np.where(used, E["nodes"] - 1, 0), used
 
 
 CORNER_ANGLE = 30.0     # degrees: a boundary vertex where the boundary turns by more is a corner
@@ -245,7 +271,11 @@ def _facet_indicator(mesh, facets):
     """Facet GridFunction (FacetFESpace, order 0) equal to 1 on the marked facets."""
     F0 = FacetFESpace(mesh, order=0)
     ind = GridFunction(F0)
-    for f in mesh.facets:
+    n = mesh.nfacet
+    if F0.ndof == n and all(F0.GetDofNrs(NodeId(FACET, i)) == (i,) for i in {0, n // 2, n - 1}):
+        ind.vec.FV().NumPy()[:] = np.fromiter((facets[i] for i in range(n)), dtype=bool, count=n)
+        return ind
+    for f in mesh.facets:  # dof number != facet number (e.g. a refined mesh): facet by facet
         for d in F0.GetDofNrs(f):
             ind.vec[d] = 1.0 if facets[f.nr] else 0.0
     return ind

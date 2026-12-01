@@ -139,15 +139,26 @@ namespace
   }
 
   // Sutherland-Hodgman: the part of the convex polygon pts (edge k from pts[k] to pts[k+1]
-  // on the line lines[lab[k]]) where s g_L >= 0
+  // on the line lines[lab[k]]) where s g_L >= 0. A point within ON h of the line (h: the scale
+  // of the line and the point; ON h^2 is the merge tolerance's sliver) is on it, hence inside:
+  // where an edge of the polygon lies on L (the rims of two open sides in one plane, e.g. a tube
+  // cut at x = const by both meshes; edges of both sides in a symmetry plane of both meshes),
+  // the signs of g_L at its ends are those of the path maps' fit error (1e-13 - 1e-12 h measured
+  // there), and Meet would put a crossing anywhere on the edge: the polygon then runs back along
+  // it, and its fan covers points of the neighbouring partner face (x' 0.053 outside F')
+  const double ON = 1e-10;
   void Clip (Array<Vec<2>> & pts, Array<int> & lab, const Array<Line> & lines, int L, double s)
   {
     Array<Vec<2>> np; Array<int> nl;
     size_t n = pts.Size();
+    const Line & B = lines[L];
+    double len = L2Norm (Vec<2> (B.E - B.O));
+    auto inside = [&] (const Vec<2> & q)
+    { return s * G(B, q) >= -ON * len * (len + L2Norm (Vec<2> (q - B.O))); };
     for (size_t k = 0; k < n; k++)
       {
         const Vec<2> & a = pts[k], & b = pts[(k + 1) % n];
-        bool ina = s * G(lines[L], a) >= 0, inb = s * G(lines[L], b) >= 0;
+        bool ina = inside (a), inb = inside (b);
         if (ina) { np.Append (a); nl.Append (lab[k]); }
         if (ina != inb)
           {

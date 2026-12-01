@@ -4,12 +4,13 @@
 mesh_snapping(mesh, phi) runs, in this order,
     snap_closest  on every edge cut by Gamma the endpoint nearer to Gamma moves onto Gamma
                   (refused if an element would invert or fall below the angle guard);
-    tuck          the faces of Gamma_h that bulge out of Omega (concave parts of Gamma) are
+    inset         the faces of Gamma_h that bulge out of Omega (concave parts of Gamma) are
                   pulled inside along grad phi;
     smooth        smart Laplacian smoothing near Gamma_h (snapped vertices slide along Gamma),
                   raising the minimum angle without changing D_h or pushing Gamma_h out.
 check(mesh, phi, exempt) returns the acceptance numbers; h_kappa(mesh, phi) the resolution
-h kappa_max (the 30-degree bound on the angles of D_h is claimed for h kappa_max <= 0.75).
+h kappa_max (the 30-degree bound on the angles of D_h is claimed for h kappa_max <= 0.75);
+gap_stats(mesh, phi) the longest face of Gamma_h and the largest distance of its vertices to Gamma.
 phi: a callable phi(X, Y) on numpy arrays and on the ngsolve coordinates x, y, negative in
 Omega, smooth with grad phi != 0 near Gamma (it need not be a distance). 2D triangle meshes.
 """
@@ -99,13 +100,15 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
     choice = {e: min(e, key=dist.get) for e in cut}
     tried = {e: {choice[e]} for e in cut}
     refused = []
+    flat = np.flatnonzero(sgn == 0)  # degenerate elements: bad in every round, moved or not
     for _ in range(rounds):
         moved = set(choice.values()) | on
         P = P0.copy()
         for v in moved:
             P[v] = target[v]
-        area, ang = _quality(P, tris)
-        bad = np.flatnonzero((sgn * area <= 0) | (ang < np.minimum(min_angle, ang0) - 1e-12))
+        S = np.flatnonzero(np.isin(tris, list(moved)).any(1))  # the others are as in P0
+        area, ang = _quality(P, tris[S])
+        bad = np.union1d(S[(sgn[S] * area <= 0) | (ang < np.minimum(min_angle, ang0[S]) - 1e-12)], flat)
         if not len(bad):
             break
         undo = set()
@@ -113,7 +116,7 @@ def snap_closest(mesh, phi, min_angle=10.0, inside=1e-8, rounds=20):
             cand = [v for v in tris[t] if v in moved]
             if cand:
                 undo.add(max(cand, key=lambda v: np.linalg.norm(target[v] - P0[v])))
-        for e in cut:
+        for e in list(choice):  # the edges refused in earlier rounds are no longer in choice
             if choice[e] in undo:
                 other = e[0] if choice[e] == e[1] else e[1]
                 if other not in tried[e]:
@@ -140,8 +143,8 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     the minimum angle of the elements of D_h in their star (no element may invert); the sign of phi at the vertex is kept, so D_h, Gamma_h and
     the snapped vertices are unchanged. The snapped vertices themselves slide along Gamma: their
     candidate is the projection onto Gamma (then back into Omega by the larger of inside and the
-    vertex's Euclidean distance to its projection onto Gamma, not its phi, so that a tucked
-    vertex stays tucked) of the step towards the
+    vertex's Euclidean distance to its projection onto Gamma, not its phi, so that an inset
+    vertex stays inset) of the step towards the
     centroid, so that two snapped vertices bunched together spread out; a slide may not push a
     face of Gamma_h further outside Omega than before smoothing (nor may any other vertex of Gamma_h) (on concave parts of Gamma a longer
     chord bulges out, and a bulging face drove a growing mode on the structured kidney). Besides the centroid
@@ -174,7 +177,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     # depth: the Euclidean distance of v to its projection onto Gamma (not its phi: the kidney phi is no distance)
     depth = {v: max(inside, np.linalg.norm(P[v] - _project(phi, P[v]))) for v in snapped}
 
-    def onto_gamma(Y, v):  # onto Gamma, then back inside Omega by the depth of v (tucked: kept)
+    def onto_gamma(Y, v):  # onto Gamma, then back inside Omega by the depth of v (inset: kept)
         T = _project(phi, Y)
         n = np.array(_grad_np(phi, T))
         return T - depth[v] * n / np.linalg.norm(n)
@@ -182,17 +185,28 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     inD = (val < 0)[tris].all(1)  # unchanged: the signs are kept
     movable = {v for v in movable if inD[star(v)].any()}  # no element of D_h: never moves
     G = _gamma_h_faces(tris, inD)
-    capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the tuck (tsclosest)
+    capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the inset (tsclosest)
     faces = {v: np.flatnonzero((G == v).any(1)) for v in movable}  # rows of G at v
 
-    def worst_all(v, X):
-        """worst(v, X[k]) for every row of X (K, 2): the min angle over the elements of D_h in
-        the star of v moved to X[k], -1 if an element inverts or a face of Gamma_h at v bulges."""
+    K = 1 + len(steps) + len(pattern) * np.array([8, 2])  # candidates (with P[v]): free, snapped
+
+    def local(v):  # the star of v (repeated for the K rows of v) and the faces of Gamma_h at v
         st = star(v)
         T = tris[st]
-        C = np.broadcast_to(P[T], (len(X), *T.shape, 2)).copy()  # (K, T, 3, 2)
-        C[:, T == v] = X[:, None]
-        a, b, c = C[:, :, 0], C[:, :, 1], C[:, :, 2]
+        E = G[faces[v]]
+        k = K[int(v in snapped)]
+        return (np.tile(T, (k, 1)), np.tile(T == v, (k, 1)), np.tile(inD[st], k), np.tile(sgn[st], k),
+                E, E[:, 0] == v, E[:, 1] == v, capG[faces[v]] + 1e-12, len(T))
+
+    def angles(vs, Ys):
+        """For every row of the arrays Ys[i] (K_i, 2): the min angle over the elements of D_h in
+        the star of vs[i] moved there, -1 if an element inverts (Gamma_h is not checked here).
+        All rows of all vertices at once (elementwise: as one vertex at a time)."""
+        L = [loc[v] for v in vs]
+        n = np.repeat([l[8] for l in L], [len(Y) for Y in Ys])  # star size of each row
+        C = P[np.concatenate([l[0] for l in L])]  # (M, 3, 2)
+        C[np.concatenate([l[1] for l in L])] = np.repeat(np.concatenate(Ys), n, axis=0)
+        a, b, c = C[:, 0], C[:, 1], C[:, 2]
         u, w = b - a, c - a
         area = 0.5 * (u[..., 0] * w[..., 1] - u[..., 1] * w[..., 0])
         ang = []
@@ -200,60 +214,98 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
             x, y = q - p, r - p
             ang.append(np.degrees(np.arccos(np.clip((x * y).sum(-1) / np.sqrt((x * x).sum(-1))
                                                      / np.sqrt((y * y).sum(-1)), -1, 1))))
-        ang = np.min(ang, axis=0)[:, inD[st]]
-        out = ang.min(1) if ang.shape[1] else np.full(len(X), 90.0)
-        out[~(sgn[st] * area > 0).all(1)] = -1.0
-        if len(faces[v]):
-            E = G[faces[v]]  # (F, 2)
-            A = np.broadcast_to(P[E[:, 0]], (len(X), len(E), 2)).copy()
-            B = np.broadcast_to(P[E[:, 1]], (len(X), len(E), 2)).copy()
-            A[:, E[:, 0] == v], B[:, E[:, 1] == v] = X[:, None], X[:, None]
-            m = np.maximum(0.0, _face_max(phi, A, B))  # (K, F)
-            out[(m > capG[faces[v]] + 1e-12).any(1)] = -1.0
+        ang = np.min(ang, axis=0)
+        start = np.concatenate(([0], np.cumsum(n)[:-1]))
+        inDs = np.concatenate([l[2] for l in L])
+        out = np.minimum.reduceat(np.where(inDs, ang, np.inf), start)
+        out[out == np.inf] = 90.0  # no element of D_h in the star (never for a movable vertex)
+        sgns = np.concatenate([l[3] for l in L])
+        out[~np.logical_and.reduceat(sgns * area > 0, start)] = -1.0
         return out
 
+    def bulges(vs, X):
+        """For every row X[k] of vertex vs[k]: does a face of Gamma_h at vs[k], with vs[k] moved
+        to X[k], bulge further outside Omega than before smoothing? (Row-independent.)"""
+        L = [loc[v] for v in vs]
+        F = np.array([len(l[4]) for l in L])
+        if not F.sum():
+            return np.zeros(len(X), dtype=bool)
+        E = np.concatenate([l[4] for l in L])
+        A, B = P[E[:, 0]], P[E[:, 1]]
+        Xr = np.repeat(X, F, axis=0)
+        E0, E1 = np.concatenate([l[5] for l in L]), np.concatenate([l[6] for l in L])
+        A[E0], B[E1] = Xr[E0], Xr[E1]
+        m = np.maximum(0.0, _face_max(phi, A, B))
+        bad = m > np.concatenate([l[7] for l in L])
+        return np.bincount(np.repeat(np.arange(len(X)), F), weights=bad, minlength=len(X)) > 0
+
+    # Gauss-Seidel in the order of the vertex numbers, run level by level: level(v) = 1 + the
+    # largest level of a movable neighbour numbered before v, so the vertices of one level are
+    # no neighbours (their updates are independent) and each sees its earlier neighbours
+    # updated, its later ones not, as in the sequential sweep; the same moves, batched.
+    loc = {v: local(v) for v in movable}
+    level = {}
+    for v in sorted(movable):
+        level[v] = 1 + max((level[u] for u in nbr[v].tolist() if u < v and u in level), default=-1)
+    levels = [[] for _ in range(1 + max(level.values(), default=-1))]
+    for v in sorted(movable):
+        levels[level[v]].append(v)
+    steps_, pattern_ = np.array(steps, dtype=float), np.array(pattern, dtype=float)
+    dirs8 = np.array([np.array([np.cos(a), np.sin(a)]) for a in np.arange(8) * np.pi / 4])
     done = set()
-    moved = np.zeros(len(P), dtype=int)  # the tick of the last move of each vertex
-    seen = np.full(len(P), -1)           # the tick of the last visit
-    tick = 0
+    dirty = np.ones(len(P), dtype=bool)  # v or a neighbour moved since the last visit of v
     for _ in range(sweeps):
         changed = False
-        for v in sorted(movable):
-            if max(moved[v], moved[nbr[v]].max()) <= seen[v]:
-                continue  # its star is as at the last visit, where v did not move
-            seen[v] = tick
-            nb = P[nbr[v]]
-            r = np.linalg.norm(nb - P[v], axis=1).mean()
-            if v in snapped:  # slide along the tangent of Gamma
-                n = np.array(_grad_np(phi, P[v]))
-                dirs = [np.array([-n[1], n[0]]) / np.linalg.norm(n)]
-                dirs.append(-dirs[0])
-            else:
-                dirs = [np.array([np.cos(a), np.sin(a)]) for a in np.arange(8) * np.pi / 4]
-            cands = [P[v] + s * (nb.mean(0) - P[v]) for s in steps]
-            cands += [P[v] + s * r * d for s in pattern for d in dirs]
-            if v in snapped:
-                cands = [onto_gamma(Y, v) for Y in cands]
-            Y = np.array([P[v]] + cands)
-            q = worst_all(v, Y)
-            ok = np.sign(phi(Y[:, 0], Y[:, 1])) == side[v]
-            best, X = q[0], None
-            for k in range(1, len(Y)):
-                if q[k] > best + 1e-9 and ok[k]:
-                    best, X = q[k], Y[k]
-            if X is not None:
-                P[v] = X
-                done.add(v)
-                changed = True
-                tick += 1
-                moved[v] = tick
+        for lev in levels:
+            vs = [v for v in lev if dirty[v]]
+            if not vs:
+                continue
+            dirty[vs] = False
+            Ys = []
+            for v in vs:
+                nb = P[nbr[v]]
+                r = np.linalg.norm(nb - P[v], axis=1).mean()
+                if v in snapped:  # slide along the tangent of Gamma
+                    n = np.array(_grad_np(phi, P[v]))
+                    t = np.array([-n[1], n[0]]) / np.linalg.norm(n)
+                    dirs = np.array([t, -t])
+                else:
+                    dirs = dirs8
+                cands = np.vstack((P[v] + steps_[:, None] * (nb.mean(0) - P[v]),
+                                   (P[v] + (pattern_ * r)[:, None, None] * dirs).reshape(-1, 2)))
+                if v in snapped:
+                    cands = [onto_gamma(Y, v) for Y in cands]
+                Ys.append(np.vstack((P[v], cands)))
+            k = np.array([len(Y) for Y in Ys])
+            row = np.repeat(np.arange(len(vs)), k)  # the vertex (index in vs) of each row
+            first = np.concatenate(([0], np.cumsum(k)[:-1]))
+            Y = np.concatenate(Ys)
+            q = angles(vs, Ys)
+            ok = np.sign(phi(Y[:, 0], Y[:, 1])) == side[np.array(vs)[row]]
+            # the bulge only for the rows that could be chosen (q[k] > q[0] + 1e-9, ok[k]): the
+            # others never are. Row 0 (P[v]) never bulges: every accepted position was checked.
+            k = np.flatnonzero(ok & (q > q[first][row] + 1e-9))
+            k = k[k != first[row[k]]]
+            if len(k):
+                q[k[bulges([vs[i] for i in row[k]], Y[k])]] = -1.0
+            for i, v in enumerate(vs):
+                best, X = q[first[i]], None
+                for j in range(first[i] + 1, first[i] + len(Ys[i])):
+                    if q[j] > best + 1e-9 and ok[j]:
+                        best, X = q[j], Y[j]
+                if X is not None:
+                    P[v] = X
+                    done.add(v)
+                    changed = True
+                    dirty[v] = True
+                    dirty[nbr[v]] = True
         if not changed:
             break
     mesh.ngmesh.Coordinates()[:] = P
     return Mesh(mesh.ngmesh.Copy()), len(done)  # a fresh copy: no stale point-search tree
 
 
-def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
+def inset(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8, min_angle=None):
     """Pull Gamma_h inside Omega: on a concave part of Gamma the chord between two vertices on
     Gamma lies outside Omega, and a face of Gamma_h outside Omega carried a real generator
     eigenvalue (structured kidney h = 0.1, k = 3: lambda 426, all energy on that element, with
@@ -262,12 +314,15 @@ def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
     kidney |grad phi| runs from 0.45 to 3.4 on Gamma; inside: so that a face at b ~ roundoff
     does not outlast the rounds), for up to `rounds` rounds, until no face of Gamma_h has
     phi > 0. A move that would invert an element or change the sign of phi at the vertex is
-    undone, so no element inverts and D_h is unchanged. Warns if Gamma_h is still outside Omega
+    undone, so no element inverts and D_h is unchanged; with min_angle (degrees), so is a move
+    that would bring an element of D_h below min(min_angle, its angle before the round). Warns
+    if Gamma_h is still outside Omega
     after the rounds. D_h = {phi < 0 at all vertices}. The mesh is modified in place; returns
     (the new Mesh, the max phi on Gamma_h after, the number of moved vertices, the number of
     inverted elements)."""
     P, tris = _arrays(mesh)
-    F = _gamma_h_faces(tris, (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1))
+    inD = (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1)  # unchanged: the signs are kept
+    F = _gamma_h_faces(tris, inD)
     sgn = np.sign(_quality(P, tris)[0])
 
     def bulge():  # max phi on each face of Gamma_h
@@ -286,8 +341,14 @@ def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
         n = np.column_stack(((phi(x + d, y) - phi(x - d, y)) / (2 * d), (phi(x, y + d) - phi(x, y - d)) / (2 * d)))
         Q = P.copy()
         Q[V] = P[V] - need[V, None] * n / (n * n).sum(1)[:, None]  # (need / |n|) n / |n|
-        while len(V):  # undo the moves that invert an element or change a sign of phi
-            bad = np.intersect1d(tris[sgn * _quality(Q, tris)[0] <= 0].ravel(), V)
+        S = np.flatnonzero(np.isin(tris, V).any(1))  # the elements touching V: no other changes
+        floor = np.minimum(min_angle, _quality(P, tris[S])[1]) - 1e-12 if min_angle is not None else None
+        while len(V):  # undo the moves that invert an element, spoil an angle of D_h, or change a sign
+            area, ang = _quality(Q, tris[S])
+            spoilt = sgn[S] * area <= 0
+            if floor is not None:
+                spoilt |= inD[S] & (ang < floor)
+            bad = np.intersect1d(tris[S][spoilt].ravel(), V)
             flip = V[np.sign(phi(Q[V, 0], Q[V, 1])) != np.sign(phi(P[V, 0], P[V, 1]))]
             bad = np.union1d(bad, flip)
             if not len(bad):
@@ -300,7 +361,7 @@ def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8):
         moved[V] = True
     b = float(bulge().max())
     if b > 0:
-        warnings.warn(f"tuck: Gamma_h is outside Omega after {rounds} rounds (max phi {b:.1e})")
+        warnings.warn(f"inset: Gamma_h is outside Omega after {rounds} rounds (max phi {b:.1e})")
     inverted = int((sgn * _quality(P, tris)[0] <= 0).sum())
     mesh.ngmesh.Coordinates()[:] = P
     return Mesh(mesh.ngmesh.Copy()), b, int(moved.sum()), inverted
@@ -328,18 +389,19 @@ def retry_refused(mesh, phi, edges, snapped, min_angle=10.0, inside=1e-8):
             if v in snapped or v in moved:
                 continue
             n = np.array(_grad_np(phi, T[v]))
-            Q = P.copy()
-            Q[v] = T[v] - inside * n / np.linalg.norm(n)
             st = star(v)
-            area, ang = _quality(Q, tris[st])
-            ang0 = _quality(P, tris[st])[1]
-            in0 = (np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris[st]].all(1)
-            in1 = (np.asarray(phi(Q[:, 0], Q[:, 1])) < 0)[tris[st]].all(1)
+            S = tris[st]  # only the star of v changes: phi and the quality there
+            ang0 = _quality(P, S)[1]
+            in0 = (np.asarray(phi(P[S, 0], P[S, 1])) < 0).all(1)
+            old = P[v].copy()
+            P[v] = T[v] - inside * n / np.linalg.norm(n)
+            area, ang = _quality(P, S)
+            in1 = (np.asarray(phi(P[S, 0], P[S, 1])) < 0).all(1)
             floor = min(min_angle, ang0[in0].min() if in0.any() else 90.0)
             if (sgn[st] * area > 0).all() and (ang[in1] >= floor - 1e-12).all():
-                P = Q
                 moved.append(v)
                 break
+            P[v] = old
         else:
             left.append(e)
     mesh.ngmesh.Coordinates()[:] = P
@@ -350,7 +412,7 @@ def check(mesh, phi, exempt=(), npts=17):
     """Acceptance numbers of a mesh for D_h = {phi < 0 at all vertices}: (number of inverted
     elements, min angle (deg) over D_h, max phi on the faces of Gamma_h (_face_max), max |phi| at
     the vertices of Gamma_h not in exempt, max |phi| at all of them). exempt: vertices allowed
-    off Gamma (mesh_snapping() sets mesh.off_gamma: tucked vertices and those of refused cut edges)."""
+    off Gamma (mesh_snapping() sets mesh.off_gamma: inset vertices and those of refused cut edges)."""
     P = mesh.ngmesh.Coordinates()[:, :2].copy()
     tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
     area, ang = _quality(P, tris)
@@ -428,18 +490,34 @@ def h_kappa(mesh, phi, d=1e-4):
     return h * kappa, h, kappa
 
 
+def gap_stats(mesh, phi):
+    """(h_Gamma, D, h_Gamma / h) for D_h = {phi < 0 at all vertices}: h_Gamma the longest face of
+    Gamma_h, D the largest Euclidean distance from a vertex of Gamma_h to its projection onto
+    Gamma (Newton along grad phi, an upper bound of its distance to Gamma), h as in h_kappa()."""
+    P, tris = _arrays(mesh)
+    P = P[:, :2]
+    inD = (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)
+    F = _gamma_h_faces(tris, inD)
+    if not len(F):
+        raise ValueError("Gamma_h is empty")
+    h_gamma = float(np.linalg.norm(P[F[:, 0]] - P[F[:, 1]], axis=1).max())
+    D = max(float(np.linalg.norm(P[v] - _project(phi, P[v]))) for v in np.unique(F))
+    h = h_kappa(mesh, phi)[1]
+    return h_gamma, D, h_gamma / h
+
+
 def _grad_np(phi, X, d=1e-7):
     return [(phi(X[0] + d, X[1]) - phi(X[0] - d, X[1])) / (2 * d),
             (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)]
 
 
-def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
+def mesh_snapping(mesh, phi, min_angle=10.0, do_inset=True, do_smooth=True):
     """Mesh snapping of a background mesh to Omega = {phi < 0}: snap_closest (guard min_angle,
-    degrees), then tuck (Gamma_h inside Omega), then smooth; if cut edges were refused and
-    do_smooth, they are retried on the smoothed mesh (retry_refused), then tuck and smooth again. phi: a callable phi(X, Y) that
+    degrees), then inset (Gamma_h inside Omega), then smooth; if cut edges were refused and
+    do_smooth, they are retried on the smoothed mesh (retry_refused), then inset and smooth again. phi: a callable phi(X, Y) that
     accepts both numpy arrays and the ngsolve coordinates x, y, negative inside, smooth with
     grad phi != 0 near Gamma; it need not be a distance. Warns when h kappa_max > 0.75 (the 30-degree bound on the angles of D_h is
-    claimed only below); raises RuntimeError if tuck leaves Gamma_h outside Omega or inverts
+    claimed only below); raises RuntimeError if inset leaves Gamma_h outside Omega or inverts
     an element. The mesh is modified in place; returns (the new Mesh, D_h = the elements with
     phi < 0 at all vertices). The Mesh carries off_gamma (the vertices of Gamma_h allowed off
     Gamma, for check()), refused_edges and h_kappa."""
@@ -455,19 +533,19 @@ def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
     off = {v for e in refused_edges for v in e}  # the vertices of refused cut edges
     snapped = set(np.flatnonzero((mesh.ngmesh.Coordinates() != P0).any(1)).tolist())
 
-    def tuck_step(mesh):
+    def inset_step(mesh):
         P1 = mesh.ngmesh.Coordinates().copy()
-        mesh, b, m, inv = tuck(mesh, phi)
-        print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
+        mesh, b, m, inv = inset(mesh, phi, min_angle=min_angle)
+        print(f"inset: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
         if b > 0 or inv:
-            raise RuntimeError(f"tuck left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
+            raise RuntimeError(f"inset left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
         t = set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)).tolist())
         off.update(t)
         snapped.update(t)
         return mesh
 
-    if do_tuck:
-        mesh = tuck_step(mesh)
+    if do_inset:
+        mesh = inset_step(mesh)
     if do_smooth:
         mesh, m = smooth(mesh, phi, P0, snapped=snapped)
         print(f"smooth: {m} vertices moved", flush=True)
@@ -479,8 +557,8 @@ def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
                 snapped.update(again)
                 off -= set(again)
                 off -= {v for v in list(off) if v not in snapped and not any(v in e for e in refused_edges)}
-                if do_tuck:
-                    mesh = tuck_step(mesh)
+                if do_inset:
+                    mesh = inset_step(mesh)
                 mesh, m = smooth(mesh, phi, P0, snapped=snapped)
                 print(f"smooth: {m} vertices moved", flush=True)
     mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)

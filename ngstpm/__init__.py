@@ -22,7 +22,7 @@ pair(p1, p2) of the paths of the subdomains of {phi < 0} and {phi > 0}, with
 its measure I.ds(side=i). Instead of a level set, Gamma can be a
 ParametricCurve, a BSplineCurve or a PointCloud (closest-point paths).
 mesh_snapping(mesh, phi) moves a background mesh so that D_h fits Gamma (snap to
-closest, tuck, smooth; module ngstpm.snapping, with check and h_kappa).
+closest, inset, smooth; module ngstpm.snapping, with check and h_kappa).
 plot(u, p, extend=True) draws a scalar field on D_h and, along the paths, on
 the band up to Gamma (matplotlib, 2D).
 """
