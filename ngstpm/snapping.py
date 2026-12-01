@@ -4,7 +4,7 @@
 mesh_snapping(mesh, phi) runs, in this order,
     snap_closest  on every edge cut by Gamma the endpoint nearer to Gamma moves onto Gamma
                   (refused if an element would invert or fall below the angle guard);
-    tuck          the faces of Gamma_h that bulge out of Omega (concave parts of Gamma) are
+    inset         the faces of Gamma_h that bulge out of Omega (concave parts of Gamma) are
                   pulled inside along grad phi;
     smooth        smart Laplacian smoothing near Gamma_h (snapped vertices slide along Gamma),
                   raising the minimum angle without changing D_h or pushing Gamma_h out.
@@ -143,8 +143,8 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     the minimum angle of the elements of D_h in their star (no element may invert); the sign of phi at the vertex is kept, so D_h, Gamma_h and
     the snapped vertices are unchanged. The snapped vertices themselves slide along Gamma: their
     candidate is the projection onto Gamma (then back into Omega by the larger of inside and the
-    vertex's Euclidean distance to its projection onto Gamma, not its phi, so that a tucked
-    vertex stays tucked) of the step towards the
+    vertex's Euclidean distance to its projection onto Gamma, not its phi, so that an inset
+    vertex stays inset) of the step towards the
     centroid, so that two snapped vertices bunched together spread out; a slide may not push a
     face of Gamma_h further outside Omega than before smoothing (nor may any other vertex of Gamma_h) (on concave parts of Gamma a longer
     chord bulges out, and a bulging face drove a growing mode on the structured kidney). Besides the centroid
@@ -177,7 +177,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     # depth: the Euclidean distance of v to its projection onto Gamma (not its phi: the kidney phi is no distance)
     depth = {v: max(inside, np.linalg.norm(P[v] - _project(phi, P[v]))) for v in snapped}
 
-    def onto_gamma(Y, v):  # onto Gamma, then back inside Omega by the depth of v (tucked: kept)
+    def onto_gamma(Y, v):  # onto Gamma, then back inside Omega by the depth of v (inset: kept)
         T = _project(phi, Y)
         n = np.array(_grad_np(phi, T))
         return T - depth[v] * n / np.linalg.norm(n)
@@ -185,7 +185,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     inD = (val < 0)[tris].all(1)  # unchanged: the signs are kept
     movable = {v for v in movable if inD[star(v)].any()}  # no element of D_h: never moves
     G = _gamma_h_faces(tris, inD)
-    capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the tuck (tsclosest)
+    capG = np.maximum(0.0, _face_max(phi, P[G[:, 0]], P[G[:, 1]]))  # bulge after the inset (tsclosest)
     faces = {v: np.flatnonzero((G == v).any(1)) for v in movable}  # rows of G at v
 
     K = 1 + len(steps) + len(pattern) * np.array([8, 2])  # candidates (with P[v]): free, snapped
@@ -305,7 +305,7 @@ def smooth(mesh, phi, P0, rings=2, sweeps=30, steps=(1.0, 0.5, 0.25), pattern=(0
     return Mesh(mesh.ngmesh.Copy()), len(done)  # a fresh copy: no stale point-search tree
 
 
-def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8, min_angle=None):
+def inset(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8, min_angle=None):
     """Pull Gamma_h inside Omega: on a concave part of Gamma the chord between two vertices on
     Gamma lies outside Omega, and a face of Gamma_h outside Omega carried a real generator
     eigenvalue (structured kidney h = 0.1, k = 3: lambda 426, all energy on that element, with
@@ -361,7 +361,7 @@ def tuck(mesh, phi, factor=1.5, rounds=5, npts=17, inside=1e-8, min_angle=None):
         moved[V] = True
     b = float(bulge().max())
     if b > 0:
-        warnings.warn(f"tuck: Gamma_h is outside Omega after {rounds} rounds (max phi {b:.1e})")
+        warnings.warn(f"inset: Gamma_h is outside Omega after {rounds} rounds (max phi {b:.1e})")
     inverted = int((sgn * _quality(P, tris)[0] <= 0).sum())
     mesh.ngmesh.Coordinates()[:] = P
     return Mesh(mesh.ngmesh.Copy()), b, int(moved.sum()), inverted
@@ -412,7 +412,7 @@ def check(mesh, phi, exempt=(), npts=17):
     """Acceptance numbers of a mesh for D_h = {phi < 0 at all vertices}: (number of inverted
     elements, min angle (deg) over D_h, max phi on the faces of Gamma_h (_face_max), max |phi| at
     the vertices of Gamma_h not in exempt, max |phi| at all of them). exempt: vertices allowed
-    off Gamma (mesh_snapping() sets mesh.off_gamma: tucked vertices and those of refused cut edges)."""
+    off Gamma (mesh_snapping() sets mesh.off_gamma: inset vertices and those of refused cut edges)."""
     P = mesh.ngmesh.Coordinates()[:, :2].copy()
     tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
     area, ang = _quality(P, tris)
@@ -511,13 +511,13 @@ def _grad_np(phi, X, d=1e-7):
             (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)]
 
 
-def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
+def mesh_snapping(mesh, phi, min_angle=10.0, do_inset=True, do_smooth=True):
     """Mesh snapping of a background mesh to Omega = {phi < 0}: snap_closest (guard min_angle,
-    degrees), then tuck (Gamma_h inside Omega), then smooth; if cut edges were refused and
-    do_smooth, they are retried on the smoothed mesh (retry_refused), then tuck and smooth again. phi: a callable phi(X, Y) that
+    degrees), then inset (Gamma_h inside Omega), then smooth; if cut edges were refused and
+    do_smooth, they are retried on the smoothed mesh (retry_refused), then inset and smooth again. phi: a callable phi(X, Y) that
     accepts both numpy arrays and the ngsolve coordinates x, y, negative inside, smooth with
     grad phi != 0 near Gamma; it need not be a distance. Warns when h kappa_max > 0.75 (the 30-degree bound on the angles of D_h is
-    claimed only below); raises RuntimeError if tuck leaves Gamma_h outside Omega or inverts
+    claimed only below); raises RuntimeError if inset leaves Gamma_h outside Omega or inverts
     an element. The mesh is modified in place; returns (the new Mesh, D_h = the elements with
     phi < 0 at all vertices). The Mesh carries off_gamma (the vertices of Gamma_h allowed off
     Gamma, for check()), refused_edges and h_kappa."""
@@ -533,19 +533,19 @@ def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
     off = {v for e in refused_edges for v in e}  # the vertices of refused cut edges
     snapped = set(np.flatnonzero((mesh.ngmesh.Coordinates() != P0).any(1)).tolist())
 
-    def tuck_step(mesh):
+    def inset_step(mesh):
         P1 = mesh.ngmesh.Coordinates().copy()
-        mesh, b, m, inv = tuck(mesh, phi, min_angle=min_angle)
-        print(f"tuck: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
+        mesh, b, m, inv = inset(mesh, phi, min_angle=min_angle)
+        print(f"inset: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
         if b > 0 or inv:
-            raise RuntimeError(f"tuck left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
+            raise RuntimeError(f"inset left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
         t = set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)).tolist())
         off.update(t)
         snapped.update(t)
         return mesh
 
-    if do_tuck:
-        mesh = tuck_step(mesh)
+    if do_inset:
+        mesh = inset_step(mesh)
     if do_smooth:
         mesh, m = smooth(mesh, phi, P0, snapped=snapped)
         print(f"smooth: {m} vertices moved", flush=True)
@@ -557,8 +557,8 @@ def mesh_snapping(mesh, phi, min_angle=10.0, do_tuck=True, do_smooth=True):
                 snapped.update(again)
                 off -= set(again)
                 off -= {v for v in list(off) if v not in snapped and not any(v in e for e in refused_edges)}
-                if do_tuck:
-                    mesh = tuck_step(mesh)
+                if do_inset:
+                    mesh = inset_step(mesh)
                 mesh, m = smooth(mesh, phi, P0, snapped=snapped)
                 print(f"smooth: {m} vertices moved", flush=True)
     mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)

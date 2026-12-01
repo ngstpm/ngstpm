@@ -94,10 +94,10 @@ def test_smooth_repairs_snapped_structured_grid(case):
     assert max(abs(phi(*mesh[v].point)) for v in verts) < 1e-6
 
 
-def test_tuck_removes_the_bulge_mode():
+def test_inset_removes_the_bulge_mode():
     """Structured kidney h = 0.1, k = 3, velocity form: after snap-to-closest a face of Gamma_h
     on a concave part of Gamma lies outside Omega and carries a real eigenvalue (rate ~ 400);
-    tucking Gamma_h inside Omega removes it and keeps D_h, also when the smoothing follows."""
+    moving Gamma_h inside Omega removes it and keeps D_h, also when the smoothing follows."""
     mesh, phi, D = eg.snapped("kidney", eg.load_mesh("structured:0.1"), "closest:10")
     assert eg.probe("velocity", mesh, 3, phi, D)[0] > 100
     for variant in ("tclosest:10", "tsclosest:10"):
@@ -108,15 +108,15 @@ def test_tuck_removes_the_bulge_mode():
 
 @pytest.mark.parametrize("h", [0.1, 0.05, 0.025])
 @pytest.mark.parametrize("case", ["disk", "kidney"])
-def test_tuck_and_smooth_keep_d_h(case, h):
-    """Structured grids, the steps of tsclosest one by one: tuck leaves Gamma_h inside Omega with
-    no inverted element, and neither snap -> tuck nor tuck -> smooth changes D_h."""
+def test_inset_and_smooth_keep_d_h(case, h):
+    """Structured grids, the steps of tsclosest one by one: inset leaves Gamma_h inside Omega with
+    no inverted element, and neither snap -> inset nor inset -> smooth changes D_h."""
     phi = EXAMPLES[CASES[case]]
     mesh = eg.load_mesh(f"structured:{h}")
     P0 = mesh.ngmesh.Coordinates().copy()
     mesh, _, _ = eg.snap_closest(mesh, phi)
     D0 = unfitted_domain(mesh, phi)[0]
-    mesh, bulge, _, inverted = eg.tuck(mesh, phi)
+    mesh, bulge, _, inverted = eg.inset(mesh, phi)
     D1 = unfitted_domain(mesh, phi)[0]
     assert bulge <= 0 and inverted == 0
     assert all(D0[i] == D1[i] for i in range(mesh.ne))
@@ -137,11 +137,11 @@ def dense_bulge(mesh, phi, n=2001):
 
 @pytest.mark.parametrize("h", [0.1, 0.05, 0.025])
 @pytest.mark.parametrize("case", ["disk", "kidney"])
-def test_snap_smooth_tuck_acceptance(case, h):
+def test_snap_smooth_inset_acceptance(case, h):
     """Structured grids, tsclosest:10: no inverted element, min angle over D_h >= 30 degrees
     (where h kappa_max <= 0.75),
     Gamma_h inside Omega (max phi on its faces <= 0, also on 2001 points per face) and its vertices on Gamma up to the inward
-    shift, except the tucked ones and those of refused cut edges."""
+    shift, except the inset ones and those of refused cut edges."""
     mesh, phi, D = eg.snapped(case, eg.load_mesh(f"structured:{h}"), "tsclosest:10")
     inverted, angle, bulge, on, _ = eg.check(mesh, phi, mesh.off_gamma)
     assert inverted == 0 and bulge <= 0 and on < 1e-7
@@ -185,8 +185,8 @@ def test_mesh_snapping_any_phi():
 @pytest.mark.parametrize("case, h", [("disk", "0.05"), ("disk", "0.025"), ("kidney", "0.025")])
 def test_mesh_snapping_retries_refused_edges(case, h):
     """The cut edges snap_closest refuses on these structured grids (4, 8, 3) are snapped on the
-    retry after smoothing: every vertex of Gamma_h on Gamma but the tucked ones (|phi| there
-    <= 1e-7 for the disk, no tuck), and the acceptance numbers still hold."""
+    retry after smoothing: every vertex of Gamma_h on Gamma but the inset ones (|phi| there
+    <= 1e-7 for the disk, no inset), and the acceptance numbers still hold."""
     phi = EXAMPLES[es.CASES[case]]
     mesh, D = ngstpm.mesh_snapping(eg.load_mesh(f"structured:{h}"), phi)
     assert mesh.refused_edges == []
@@ -196,9 +196,9 @@ def test_mesh_snapping_retries_refused_edges(case, h):
         assert every < 1e-7
 
 
-def test_tuck_angle_guard_binds():
+def test_inset_angle_guard_binds():
     """With a guard that binds (89 degrees on the snapped structured kidney h = 0.1), no element
-    of D_h ends below min(89, its angle before the tuck); D_h is unchanged and nothing inverts."""
+    of D_h ends below min(89, its angle before the inset); D_h is unchanged and nothing inverts."""
     phi = EXAMPLES[es.CASES["kidney"]]
     mesh, _, _ = eg.snap_closest(eg.load_mesh("structured:0.1"), phi)
     P0, tris = eg._arrays(mesh)
@@ -206,7 +206,7 @@ def test_tuck_angle_guard_binds():
     ang0 = eg._quality(P0, tris)[1]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # the bulge may survive such a guard
-        mesh, _, moved, inverted = eg.tuck(mesh, phi, min_angle=89.0)
+        mesh, _, moved, inverted = eg.inset(mesh, phi, min_angle=89.0)
     P = mesh.ngmesh.Coordinates()
     assert inverted == 0 and moved < 8  # unguarded, 8 vertices move here
     assert ((np.asarray(phi(P[:, 0], P[:, 1])) < 0)[tris].all(1) == inD).all()
@@ -218,7 +218,7 @@ def test_tuck_angle_guard_binds():
 def test_gap_stats(case):
     """Structured h = 0.05, tsclosest:10: the faces of Gamma_h are at most 2 h long (measured
     1.63 h disk, 1.54 h kidney); the disk vertices of Gamma_h are at the inward shift 1e-8 from
-    Gamma, the kidney ones up to the tuck depth, O(h^2) (measured 0.95 h^2)."""
+    Gamma, the kidney ones up to the inset depth, O(h^2) (measured 0.95 h^2)."""
     mesh, phi, _ = eg.snapped(case, eg.load_mesh("structured:0.05"), "tsclosest:10")
     h_gamma, D, ratio = ngstpm.snapping.gap_stats(mesh, phi)
     h = h_gamma / ratio

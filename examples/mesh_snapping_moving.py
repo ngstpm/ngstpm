@@ -2,7 +2,7 @@
 
 phi_t is the kidney of Example 3 rotated by a quarter turn and shifted as t goes from 0 to 1.
 Each panel snaps a fresh copy of the same structured background mesh to phi_t
-(ngstpm.mesh_snapping: snap to closest, tuck, smooth) and shows the mesh, D_h (shaded),
+(ngstpm.mesh_snapping: snap to closest, inset, smooth) and shows the mesh, D_h (shaded),
 Gamma_h (red, its snapped vertices as dots) and Gamma (black).
 
     python mesh_snapping_moving.py [--h 0.05] [--n 5] [--out mesh_snapping_moving.png]
