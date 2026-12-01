@@ -226,5 +226,6 @@ python examples/poisson_interface.py    # interface problem: fitted, snapped, un
 python examples/poisson_interface_two_meshes.py  # the same on two non-matching meshes
 python examples/poisson_interface_two_meshes_3d.py  # two meshes, unit sphere (a few minutes)
 python examples/poisson_interface_3d.py  # one carved background mesh: EXPERIMENTAL, does not converge
+python examples/monge_ampere.py         # Monge-Ampere (Bellman iteration): disk, ellipse (TPM), fitted disk
 pytest
 ```
