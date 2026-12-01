@@ -58,7 +58,7 @@ def solve(mesh, order, lam, mu, f, g, phi, D=None, tau=1.0, dirichlet=".*", full
     sigma = stress(sP, w1, w2) if full else sP
     lhs += uhat.Transfer(p, gradient=compliance(sigma, lam, mu) + skew(gam)) * muh * dB
     rhs += g(*p.target) * muh * dB
-    bc = (g(x, y), BND, mesh.Boundaries(dirichlet))
+    bc = (g(*(x, y, z)[:mesh.dim]), BND, mesh.Boundaries(dirichlet))
     return finish(lhs, rhs, fes, top, bc, mesh, order, lam, mu, D), D
 
 
