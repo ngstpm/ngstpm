@@ -1,0 +1,235 @@
+"""Steady axisymmetric (no swirl) Navier-Stokes in stress-velocity-rotation form, mixed HDG with
+weakly symmetric stress, fitted mesh of the meridian half-plane (x, y) = (z, r): the method of
+HDG/reports/axisymmetric-hdg-tpm-note.pdf (Section 4), i.e. stokes_stress.py / oseen_stress.py
+with every integral weighted by r and one more local unknown, the hoop stress s = sigma_thth.
+
+    A_m(sigma, s) - grad u + S(gamma) = 0,   A_h(sigma, s) - u_r/r = 0,   sigma = sigma^t,
+    (u . grad) u - (1/r) div(r sigma) + (s/r) e_r = f,
+
+A_m, A_h the meridian and hoop parts of dev(sigma^3D)/(2 mu), tr sigma^3D = tr sigma + s,
+p = -(tr sigma + s)/3. Rows ((., .)_r, <., .>_r weighted by r; (., .)_K unweighted):
+
+    (A_m, tau)_r + (A_h, t)_r - (grad u, tau)_r + <u - uhat, tau n>_r - (u_r, t)_K
+        + (S(gamma), tau)_r + (xi, tr tau + t)_r = 0
+    (sigma, S(eta))_r = 0
+    (sigma, grad v)_r + (s, v_r)_K - (u x q, grad v) - <sigma_hat n, v>_r = (f, v)_r
+    (tr sigma + s - rho, chi)_r = 0,   <uhat . n, psi>_r,dK = 0
+    <sigma_hat n, mu>_r = 0 (interior),   <sigma n - S (u - uhat), mu>_r = <gN, mu>_r (outlet),
+    sigma_hat n = sigma n - S (u - uhat) - (beta . n) uhat,  r beta = q,
+
+with q = r beta given (Oseen) or the post-processed q** of r u_h (Picard, below). Spaces as
+in stokes_stress.py (sigma: P_k + PEERS enrichment, elasticity.py) plus s in P_k(K) (local).
+Faces on the axis (r = 0): every face integral vanishes, so uhat there enters no row; its dofs
+are marked Dirichlet (value 0, no effect). u_r = 0 and d_r w = 0 on the axis are not imposed.
+
+Picard (navier_stokes_stress.py with the axisymmetric divergence-free condition div(r beta) = 0,
+note Section 4.1): q** in BDM_{k+1}, on each K
+
+    <(q** - r uhat) . n, m>_F = 0    m in P_{k+1}(F),        (q** - r u_h, grad w)_K = 0   w in P_k / R,
+    (curl q** - (r (L_21 - L_12) - u_h,1), b)_K = 0          b in b_K P_{k-1},
+
+L = P_k(A_m + S(gamma)); div q** = 0 exactly because (u_h, grad w)_r = <uhat . n, w>_r for
+w in P_k (row of tau tested with (w I, w)). q** is used as it is (r beta, never divided by r).
+S = mu + max |beta . n|/2 with beta = u_h of the previous iterate (oseen_stress.stabilization);
+the first step is Stokes (q = 0, S = mu).
+
+Tu's stenosis: the geometry, data and outputs of axisymmetric_ns.py (nu = mu = 2/Re); wall
+shear tau_w / tau_P = -t . sigma_h n / (4 mu).
+
+Observed (D_s = 0.75, k = 2, h = 0.5, Picard 24 / 29 / 68 at Re = 100 / 200 / 500): peak
+tau_w/tau_P 22.14 / 28.23 / - (hnear 0.1, local), 22.66 / 30.05 / 43.88 (hnear 0.05, COSMOS
+4414273), 23.02 / 30.62 / 45.91 (hnear 0.025, COSMOS 4414274); converged Taylor-Hood
+(axisymmetric_ns.py) 22.99 / 30.56 / 45.98, i.e. within 0.2 %, on the same polyline wall
+(tube_mesh). Reattachment Z = 5.49 / 9.99 / 23.03 at hnear 0.025. The exact-cosine reference
+(tu_mesh.py) is 22.69 / 30.19 / 45.4: HDG at hnear 0.025 is 1.5 % above it.
+"""
+import numpy as np
+from ngsolve import *
+
+import axisymmetric_ns as th
+from elasticity import free_dofs, skew, solve_linear_system, spaces as el_spaces, stress
+from oseen_stress import stabilization
+
+R = y                                   # the weight
+
+
+def spaces(mesh, order, dirichlet):
+    """(sigma_P, p, -, u, gamma, uhat, xi, rho, s): elasticity.spaces(split=True) and the hoop
+    stress s in P_k (local)."""
+    fes, top = el_spaces(mesh, order, dirichlet, split=True)
+    return fes * L2(mesh, order=order), top
+
+
+def compliance3(sigma, s, mu):
+    """(A_m, A_h): the meridian and hoop parts of dev(sigma^3D)/(2 mu)."""
+    m = (Trace(sigma) + s) / 3
+    return (sigma - m * Id(2)) / (2 * mu), (s - m) / (2 * mu)
+
+
+def rows(lhs, rhs, trial, test, mu, f, tau):
+    """The weighted local rows and the mass rows; returns sigma_hat n without convection."""
+    n = specialcf.normal(2)
+    dV = dx(bonus_intorder=2)
+    dS = dx(element_boundary=True, bonus_intorder=2)
+    (sP, p, _, u, gam, uhat, xi, rho, s), (tP, q, _, v, eta, muh, chi, psi, t) = trial, test
+    sigma, tau_ = stress(sP, p), stress(tP, q)
+    Am, Ah = compliance3(sigma, s, mu)
+    sigmahat_n = sigma * n - tau * mu * (u - uhat)
+    lhs += (InnerProduct(Am, tau_) + Ah * t - InnerProduct(grad(u), tau_) + InnerProduct(skew(gam), tau_)
+            + xi * (Trace(tau_) + t)) * R * dV - u[1] * t * dV + (u - uhat) * (tau_ * n) * R * dS
+    lhs += InnerProduct(sigma, skew(eta)) * R * dV
+    lhs += InnerProduct(sigma, grad(v)) * R * dV + s * v[1] * dV - sigmahat_n * v * R * dS
+    rhs += f * v * R * dV
+    lhs += (Trace(sigma) + s - rho) * chi * R * dV + (uhat * n) * psi * R * dS
+    return sigmahat_n
+
+
+def convection(lhs, trial, test, q, skip):
+    """-(u x q, grad v) + <(q . n) uhat, v - keep mu>_dK, q = r beta (oseen_stress.convection
+    with the weight carried by q); keep = 0 on the faces where skip = 1 (do-nothing)."""
+    n = specialcf.normal(2)
+    u, uhat, v, muh = trial[3], trial[5], test[3], test[5]
+    lhs += -InnerProduct(OuterProduct(u, q), grad(v)) * dx(bonus_intorder=2)
+    lhs += (q * n) * uhat * (v - (1 - skip) * muh) * dx(element_boundary=True, bonus_intorder=2)
+
+
+def oseen(mesh, order, mu, f, g, gN, q=None, S=None, dirichlet="inlet|wall", factor=None):
+    """One solve: Stokes if q is None. g on the faces of dirichlet, gN (vector CF) on "outlet"
+    (zero if None), the axis faces inert. S: the stabilisation constant (default mu).
+    Returns gfu (the components of spaces) and the component GridFunctions."""
+    S = mu if S is None else S
+    fes, top = spaces(mesh, order, dirichlet + "|axis")
+    trial, test = fes.TnT()
+    lhs = BilinearForm(fes, condense=True)
+    rhs = LinearForm(fes)
+    sigmahat_n = rows(lhs, rhs, trial, test, mu, f, S / mu)
+    skip = GridFunction(FacetFESpace(mesh, order=0))
+    skip.Set(1, definedon=mesh.Boundaries(".*"))
+    if q is not None:
+        convection(lhs, trial, test, q, skip)
+    lhs += sigmahat_n * test[5] * R * dx(element_boundary=True, bonus_intorder=2)
+    if gN is not None:
+        rhs += gN * test[5] * R * ds("outlet", skeleton=True, bonus_intorder=2)
+    gfu = GridFunction(fes)
+    gfu.components[5].Set(g, BND, definedon=mesh.Boundaries(dirichlet))
+    solve_linear_system(lhs, rhs, gfu, free_dofs(fes, top, True), factor)
+    return gfu
+
+
+def fields(gfu):
+    """sigma_h (meridian), s_h, u_h, gamma_h, uhat_h, p_h."""
+    sP, p, _, u, gam, uhat, _, _, s = gfu.components
+    sigma = stress(sP, p)
+    return sigma, s, u, gam, uhat, -(Trace(sigma) + s) / 3
+
+
+def postprocess_q(mesh, order, mu, gfu):
+    """q** in HDiv(k+1) with div q** = 0, from r u_h, r uhat_h (rows of the module docstring)."""
+    k = order
+    sigma, s, u_h, gam, uhat_h, _ = fields(gfu)
+    n = specialcf.normal(2)
+    dV, dS = dx(bonus_intorder=2), dx(element_boundary=True, bonus_intorder=2)
+    L = GridFunction(MatrixValued(L2(mesh, order=k), dim=2))
+    L.Set(compliance3(sigma, s, mu)[0] + skew(gam))
+    Z = H1(mesh, order=k + 2)
+    fes = (VectorL2(mesh, order=k + 1) * Discontinuous(FacetFESpace(mesh, order=k + 1))
+           * L2(mesh, order=k) * Z)
+    (us, la, lw, lz), (vs, ma, mw, mz) = fes.TnT()
+
+    def B(u, a, w, z):
+        J = grad(u)
+        return (u * n) * a * dS + u * grad(w) * dV + (J[1, 0] - J[0, 1]) * z * dV
+    lhs = BilinearForm(B(us, ma, mw, mz) + B(vs, la, lw, lz))
+    rhs = LinearForm((R * uhat_h * n) * ma * dS + R * u_h * grad(mw) * dV
+                     + (R * (L[1, 0] - L[0, 1]) - u_h[0]) * mz * dV)
+    free = fes.FreeDofs()
+    W, Zr = fes.Range(2), fes.Range(3)
+    for el in mesh.Elements(VOL):                    # w in P_k / R
+        free.Clear(W.start + fes.components[2].GetDofNrs(el)[0])
+    for i in range(Z.ndof):                          # b in b_K P_{k-1}
+        if Z.CouplingType(i) != COUPLING_TYPE.LOCAL_DOF:
+            free.Clear(Zr.start + i)
+    lhs.Assemble()
+    rhs.Assemble()
+    sol = GridFunction(fes)
+    sol.vec.data = lhs.mat.Inverse(free, inverse="umfpack") * rhs.vec
+    q = GridFunction(HDiv(mesh, order=k + 1))
+    q.Set(sol.components[0], dual=True)
+    q.l2 = sol.components[0]
+    return q
+
+
+def picard(mesh, order, mu, f, g, gN=None, tol=1e-8, maxit=50, log=print, gfu=None):
+    """Picard from Stokes (or from gfu): steps until |u^n - u^(n-1)|_r / |u^(n-1)|_r < tol.
+    Returns gfu, the number of solves and the last q**."""
+    q, S = None, None
+    if gfu is not None:
+        q = postprocess_q(mesh, order, mu, gfu)
+        S = stabilization(mesh, fields(gfu)[2], mu, order)
+    prev = None if gfu is None else fields(gfu)[2]
+    for it in range(1, maxit + 1):
+        gfu = oseen(mesh, order, mu, f, g, gN, q, S)
+        u = fields(gfu)[2]
+        inc = None
+        if prev is not None:
+            inc = sqrt(Integrate((u - prev) ** 2 * R, mesh) / Integrate(prev ** 2 * R, mesh))
+        log(it, inc, S)
+        if inc is not None and inc < tol:
+            return gfu, it, q
+        prev = GridFunction(u.space)
+        prev.vec.data = u.vec
+        q = postprocess_q(mesh, order, mu, gfu)
+        S = stabilization(mesh, u, mu, order)
+    raise RuntimeError(f"Picard did not converge in {maxit} steps (increment {inc:.2e})")
+
+
+def wall_shear(mesh, gfu, mu, zmin=-5.0, zmax=30.0, nq=5):
+    """(z, tau_w / tau_P) at nq points of each wall face, sorted (axisymmetric_ns.wall_shear with
+    sigma_h: -t . sigma_h n / (4 mu))."""
+    sigma = BoundaryFromVolumeCF(fields(gfu)[0])
+    nv = specialcf.normal(2)
+    tau = -CF((nv[1], -nv[0])) * (sigma * nv) / (4 * mu)
+    pts = []
+    for el in mesh.Elements(BND):
+        if el.mat != "wall":
+            continue
+        tr = mesh.GetTrafo(el)
+        for t in (np.arange(nq) + 0.5) / nq:
+            mip = tr(t)
+            if zmin <= x(mip) <= zmax:
+                pts.append((x(mip), tau(mip)))
+    pts.sort()
+    return np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
+
+
+def tu(Ds, Ls, Res, k, h, hnear, log=print):
+    """Tu's stenosis (axisymmetric_ns.run with this solver); Picard continued along Res."""
+    mesh = th.tube_mesh(Ds, Ls, h, hnear, order=k)
+    log(f"Tu stenosis HDG D_s = {Ds:g}, L_s = {Ls:g}, k = {k}, h = {h:g} (near {hnear:g}): {mesh.ne} elements")
+    g = CF((IfPos(x - th.Z_IN - 1e-9, 0, 2 * (1 - y * y)), 0))      # Tu's (6) on the inlet, 0 on the wall
+    gfu, rows_ = None, []
+    for Re in Res:
+        mu = 2.0 / Re
+        gfu, its, _ = picard(mesh, k, mu, CF((0, 0)), g, None, gfu=gfu, maxit=150, log=lambda *a: None)
+        zs, tau = wall_shear(mesh, gfu, mu)
+        ip = int(np.argmax(tau))
+        rec = th.recirculation(zs, tau)
+        ref = th.TU_PEAK.get((round(Ds, 2), Re))
+        rows_.append(dict(Re=Re, peak=tau[ip], z_peak=zs[ip], rec=rec, its=its))
+        log(f"  Re = {Re:g}: Picard {its}; peak tau_w/tau_P {tau[ip]:.3f} at Z = {zs[ip]:.3f}"
+            + (f" (Tu {ref})" if ref else "")
+            + f"; recirculation {'none' if rec is None else f'Z in [{rec[0]:.2f}, {rec[1]:.2f}]'}")
+    return mesh, gfu, rows_
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--Ds", type=float, default=0.75)
+    ap.add_argument("--Ls", type=float, default=2.5)
+    ap.add_argument("--Re", type=float, nargs="+", default=[100, 200, 500])
+    ap.add_argument("--k", type=int, default=2)
+    ap.add_argument("--h", type=float, default=0.25)
+    ap.add_argument("--hnear", type=float, default=0.05)
+    a = ap.parse_args()
+    tu(a.Ds, a.Ls, sorted(a.Re), a.k, a.h, a.hnear)
