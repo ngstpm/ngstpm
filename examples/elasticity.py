@@ -307,13 +307,17 @@ def hdg_rows(lhs, rhs, trial, test, lam, mu, f, tau=1.0, D=None):
     dS = dx(element_boundary=True, definedonelements=D)
     (sP, p, _, u, gam, uhat), (tP, q, _, v, eta, muh) = trial[:6], test[:6]
     sigma, tau_ = stress(sP, p), stress(tP, q)
-    sigmahat_n = sigma * n - tau * mu * (u - uhat)
+    # 3D: the enrichment is divergence-free with B n = 0 on dK, so it drops out of the rows with
+    # grad u, grad v and the normal traces (kept, it only adds round-off entries to the matrix:
+    # hemodynamics_3d.py, k = 2, 7% more nonzeros and over 1 GB more for the factorisation)
+    s0, t0 = (sP, tP) if d == 3 else (sigma, tau_)
+    sigmahat_n = s0 * n - tau * mu * (u - uhat)
     c = (lambda cf: cf.Compile()) if d == 3 else (lambda cf: cf)   # 3D: B_m evaluated once
 
-    lhs += c(InnerProduct(compliance(sigma, lam, mu), tau_) - InnerProduct(grad(u), tau_)
-             + InnerProduct(skew(gam), tau_)) * dV + c((u - uhat) * (tau_ * n)) * dS
+    lhs += c(InnerProduct(compliance(sigma, lam, mu), tau_) - InnerProduct(grad(u), t0)
+             + InnerProduct(skew(gam), tau_)) * dV + c((u - uhat) * (t0 * n)) * dS
     lhs += c(InnerProduct(sigma, skew(eta))) * dV
-    lhs += c(InnerProduct(sigma, grad(v))) * dV - c(sigmahat_n * v) * dS
+    lhs += c(InnerProduct(s0, grad(v))) * dV - c(sigmahat_n * v) * dS
     rhs += f * v * dV
     if len(trial) == 8:
         (xi, rho), (chi, psi) = trial[6:], test[6:]

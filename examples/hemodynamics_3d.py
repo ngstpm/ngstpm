@@ -1,0 +1,626 @@
+"""Linear hemodynamics FSI in 3D (Meddahi 2025, Example 3): a pressure pulse travelling through a
+fluid-filled elastic tube, on two independent meshes coupled by transfer paths. Port of the run of
+the applied paper's 3D figure, ngsolve-tpm fsi3d/meddahi_ex3.py
+
+    --order 2 --h 0.25 --h-solid 0.18 --solid-outside 2.0 --symmetric --dt 1e-4 --vtk
+
+(ngsolve-tpm results_cosmos/ex3_fitted_sym_k2_vtk, COSMOS job 3742434), with the coupling and
+meshes it uses (ngsolve-tpm ngshdg/fsi/coupling.py, meshes3d.py) and the HDG of elasticity.py,
+restricted to that configuration:
+
+  fluid  Omega_F = {0 < x < L, y^2 + z^2 < R^2}, rho_F = 1, mu_F = 0.035 (the benchmark's value,
+         Fu & Kuang 2022; Meddahi's (50) prints 1), exactly incompressible stress-velocity Stokes;
+  solid  Omega_S = {0 < x < L, R^2 < y^2 + z^2 < (R + 0.1)^2}, rho_S = 1.1, mu_S = 0.575e6,
+         lambda_S = 1.7e6, no spring;
+  BCs    fluid inlet x = 0: (sigma n)_x = p_in(t) (n = -e_x), uhat_y = uhat_z = 0; outlet x = L:
+         (sigma n)_x = 0, uhat_y = uhat_z = 0; solid ends clamped, outer wall traction-free;
+  p_in(t) = (p_max/2)(1 - cos(2 pi t/t_max)) for t <= t_max = 3e-3, 0 after, p_max = 1.333e4;
+  output at t = 4, 8, 12 ms (Meddahi's Fig. 5): pressure on (x, 0, 0), u_y on (x, 0.55, 0).
+
+Meshes: each side symmetric under y -> -y, z -> -z, y <-> z (Netgen meshes the wedge
+0 <= z <= y, reflected into the other seven), so the axisymmetric load gives no lateral response.
+The fluid's interface vertices lie on Sigma = {|(y, z)| = R}; the solid tube's inner radius is
+R + 2 h_S^2/(8 R), so that its straight interface faces lie outside Sigma.
+
+HDG on each side (k >= 1): the weakly symmetric stress HDG of elasticity.py in 3D (spaces,
+hdg_rows, stress): sigma in P_k^{3x3} + curl((curl A(K)) b_K) (Cockburn-Shi 2013; Cardenas-Solano
+2024), u in P_k^3, the rotation gamma in P_k^3, uhat in P_k(F)^3, sigmahat n = sigma n - tau
+(u - uhat), tau = mu (fluid: mu_F; solid: mu_S). The fluid (lam = inf) adds xi in P_0 (local) and
+rho in P_0 (global, the element means of tr sigma) with the row <uhat . n, r>_dK (spaces(split=
+True)); its pressure is -tr(sigma)/3. All but uhat, rho and the dofs of the elements owning
+interface faces (made global: the coupling rows read them) are condensed.
+
+Coupling (the rows of ngsolve-tpm coupling.py on ngstpm's pairing): the paths are the quasi-normal
+transfer paths of phi = |(y, z)| - R (fluid) and -phi (solid), radial segments x_i -> xbar;
+pair() builds the common subdivision of Sigma and I.points the rule of order 2k + 2 on its pieces,
+on the fluid faces (traction rows) and on the solid faces (kinematic rows), with the partner x'
+whose path ends at the same xbar. The uhat rows of the interface faces are replaced by, with
+nu = -e_r at xbar:
+
+  traction (fluid faces):   -sigma_F(xbar) nu - tau_F (u_F - uhat_F)(x_F)
+                            + sigma_S(xbar) nu - tau_S (u_S - uhat_S)(x_S) = 0,
+  kinematic (solid faces):  cdt (uhat_F(x_F) + TP_F) - (uhat_S(x_S) + TP_S) = -h0,
+
+sigma_i(xbar) the polynomial of the element of x_i extrapolated to xbar, TP_i = int_{x_i}^{xbar}
+(A_i sigma_i + S(gamma_i)) dl (k + 2 Gauss points), cdt = (beta/gamma) dt and h0 the Newmark history
+of the extended solid displacement uhat_S + TP_S at the points xbar.
+
+Time stepping: Crank-Nicolson fluid from the first step (a_F(0) = 0 is exact here: zero data and
+p_in(0) = p_in'(0) = 0), Newmark(1/4, 1/2) solid, one factorisation (UMFPACK).
+
+The rows are assembled in numpy at the points of I.points, not with I.ds: they replace the uhat
+rows of the interface faces of the two condensed matrices. ngsolve-tpm's pairing (the fluid and
+solid faces mapped to the parameter plane (x, theta/2 pi) and clipped there; xbar the image of
+the parameter point, not the radial projection) gives other pieces and paths: on the coarse
+tubes of tests/test_hemodynamics_3d.py (L = 1, h 0.5 / 0.25, three steps) the samples differ by
+1e-5 - 1.3e-4 (pressure, |u_F|) and 1.5e-3 - 8.4e-3 (solid u_y, von Mises) relative l2, k = 1, 2.
+
+Differences from MATLAB (unfitted-hdg; this run follows ngsolve-tpm, the run of the figure):
+- tau_S = mu_S (MATLAB: tau = 1, LinearElasticityMatrices.m:45, 105) and tau_F = mu_F.
+- Crank-Nicolson from the first step (MATLAB and hemodynamics.py: one backward-Euler step).
+- The kinematic row is the MATLAB one (cdt-scaled, InterfaceProblem.m:340-354) with the solid
+  history taken at xbar (extended displacement), not on Gamma_h^S.
+- The stress enrichment is the 3D one of elasticity.py, 3 (k + 1)(k + 2)/2 P_0 coefficients per
+  element (not compared with a MATLAB 3D basis).
+
+Usage (the figure's run: about 500k global unknowns, ~47 min on a COSMOS lu48 node):
+    python hemodynamics_3d.py --order 2 --h 0.25 --h-solid 0.18 --dt 1e-4 --vtk --out DIR
+"""
+import argparse
+import itertools
+import os
+import time
+
+import numpy as np
+import scipy.sparse as sp
+from ngsolve import (BND, CF, COUPLING_TYPE, VOL, BilinearForm, ElementId, FacetFESpace, GridFunction, Id, IfPos,
+                     InnerProduct, Integrate, L2, LinearForm, Mesh, Norm, Parameter, TaskManager, Trace, VTKOutput,
+                     cos, ds, dx, pi, sqrt)
+from ngsolve.la import SparseMatrixd
+
+import elasticity as el
+from ngstpm import pair, transfer_paths
+
+L, R, THICK = 5.0, 0.5, 0.1
+RHO_F, MU_F = 1.0, 0.035
+RHO_S, MU_S, LAM_S = 1.1, 0.575e6, 1.7e6
+P_MAX, T_MAX = 1.333e4, 3e-3
+BETA, GAMMA = 0.25, 0.5
+SOLID_OUTSIDE = 2.0                       # solid inner radius R + SOLID_OUTSIDE h_S^2 / (8 R)
+SNAPSHOT_TIMES = (4e-3, 8e-3, 12e-3)
+
+
+# ---- meshes (ngsolve-tpm meshes3d.py: cylinder_pair_symmetric) -------------------------------
+
+def solid_inner_radius(h_solid, factor=SOLID_OUTSIDE):
+    """R + factor h^2/(8 R): the solid's straight interface faces (chord sag ~ h^2/(8 R)) then
+    lie outside Sigma."""
+    return R + factor * h_solid * h_solid / (8 * R)
+
+
+def _symmetric_tube(r_in, r_out, length, h):
+    """Points and tets of r_in < |(y, z)| < r_out, 0 < x < length (a full cylinder for r_in = 0),
+    symmetric under y -> -y, z -> -z and y <-> z: Netgen meshes the wedge 0 <= z <= y, which is
+    reflected into the other seven."""
+    from netgen.occ import Box, Cylinder, HalfSpace, OCCGeometry, Pnt, Vec, X
+    body = Cylinder(Pnt(0, 0, 0), X, r=r_out, h=length)
+    if r_in > 0:
+        body = body - Cylinder(Pnt(0, 0, 0), X, r=r_in, h=length)
+    cut = Box(Pnt(-1, 0, 0), Pnt(length + 1, 2 * r_out, 2 * r_out)) * HalfSpace(Pnt(0, 0, 0), Vec(0, -1, 1))
+    m = OCCGeometry(body * cut).GenerateMesh(maxh=h)
+    Pw = np.array([p.p for p in m.Points()])
+    Tw = np.array([[v.nr - 1 for v in e.vertices] for e in m.Elements3D()])
+    Pw[np.abs(Pw[:, 2]) < 1e-12, 2] = 0.0                     # onto the symmetry planes
+    on_diag = np.abs(Pw[:, 1] - Pw[:, 2]) < 1e-12
+    Pw[on_diag, 2] = Pw[on_diag, 1]
+    key, P, tets = {}, [], []
+    for swap in (False, True):
+        for sy in (1, -1):
+            for sz in (1, -1):
+                Q = Pw[:, [0, 2, 1]] if swap else Pw.copy()
+                Q[:, 1] *= sy
+                Q[:, 2] *= sz
+                ids = []
+                for q in Q:
+                    kq = tuple(np.round(q, 10) + 0.0)
+                    if kq not in key:
+                        key[kq] = len(P)
+                        P.append(q)
+                    ids.append(key[kq])
+                tets.extend(np.array(ids)[Tw])
+    P, tets = np.array(P), np.array(tets)
+    _, keep = np.unique(np.sort(tets, axis=1), axis=0, return_index=True)
+    tets = tets[np.sort(keep)]
+    Q = P[tets]                                               # Netgen's orientation for every tet
+    pos = np.einsum("ij,ij->i", Q[:, 1] - Q[:, 0], np.cross(Q[:, 2] - Q[:, 0], Q[:, 3] - Q[:, 0])) > 0
+    tets[pos] = tets[pos][:, [0, 2, 1, 3]]
+    return P, tets
+
+
+def _mesh(P, tets, length, lateral, material):
+    """The NGSolve mesh of the tets; boundary faces named "inlet" (x = 0), "outlet" (x = length)
+    or lateral(centre)."""
+    from netgen.meshing import Element2D, Element3D, FaceDescriptor, MeshPoint
+    from netgen.meshing import Mesh as NGMesh
+    from netgen.meshing import Pnt as MPnt
+    faces = {}
+    for tet in tets:
+        for i in range(4):
+            faces.setdefault(tuple(sorted(np.delete(tet, i))), []).append(tet[i])
+    used = np.unique(tets)
+    new = {v: i for i, v in enumerate(used)}
+    m = NGMesh(dim=3)
+    pid = [m.Add(MeshPoint(MPnt(*P[v]))) for v in used]
+    fds = {}
+    for tri, opp in faces.items():
+        if len(opp) != 1:
+            continue
+        c = P[list(tri)].mean(axis=0)
+        name = "inlet" if abs(c[0]) < 1e-9 else "outlet" if abs(c[0] - length) < 1e-9 else lateral(c)
+        if name not in fds:
+            fds[name] = len(fds) + 1
+            m.Add(FaceDescriptor(surfnr=fds[name], domin=1, domout=0, bc=fds[name]))
+            m.SetBCName(fds[name] - 1, name)
+        a, b, c_ = tri                                        # normal away from the tet
+        if np.cross(P[b] - P[a], P[c_] - P[a]) @ (P[opp[0]] - P[a]) > 0:
+            b, c_ = c_, b
+        m.Add(Element2D(fds[name], [pid[new[v]] for v in (a, b, c_)]))
+    for tet in tets:
+        m.Add(Element3D(1, [pid[new[v]] for v in tet]))
+    m.SetMaterial(1, material)
+    return Mesh(m)
+
+
+def tube_meshes(h, h_solid, length=L):
+    """(fluid mesh, solid mesh), symmetric; boundaries inlet, outlet, interface (both) and wall
+    (solid outer surface). The solid's inner radius is solid_inner_radius(h_solid)."""
+    r_s = solid_inner_radius(h_solid)
+    P, T = _symmetric_tube(0.0, R, length, h)
+    mF = _mesh(P, T, length, lambda c: "interface", "fluid")
+    P, T = _symmetric_tube(r_s, R + THICK, length, h_solid)
+    mid = 0.5 * (r_s + R + THICK)
+    mS = _mesh(P, T, length, lambda c: "interface" if np.hypot(c[1], c[2]) < mid else "wall", "solid")
+    return mF, mS
+
+
+# ---- one side: the stress HDG of elasticity.py, and point values of its fields -----------------
+
+def _boundary_faces(mesh, regions):
+    """(facet numbers, boundary element numbers) of the boundary regions."""
+    mask = mesh.Boundaries(regions).Mask()
+    els = [el for el in mesh.Elements(BND) if mask[el.index]]
+    return [el.faces[0].nr for el in els], [el.nr for el in els]
+
+
+def _monomials(Rr, k):
+    exps = [e for e in itertools.product(range(k + 1), repeat=Rr.shape[1]) if sum(e) <= k]
+    return np.stack([np.prod(Rr ** np.array(e), axis=1) for e in exps], 1)
+
+
+def _lattice(dim, k):
+    pts = [np.array(e) / k for e in itertools.product(range(k + 1), repeat=dim) if sum(e) <= k]
+    c = np.full(dim, 1.0 / (dim + 1))
+    return np.array([c + 0.9 * (p - c) for p in pts])
+
+
+def _affine(trafo, dim):
+    refs = [tuple(0.0 for _ in range(dim))] + [tuple(1.0 if i == j else 0.0 for i in range(dim)) for j in range(dim)]
+    pts = [np.array(trafo(*r).point) for r in refs]
+    return pts[0], np.column_stack([p - pts[0] for p in pts[1:]])
+
+
+class Side:
+    """One side, condensed: the rows of elasticity.hdg_rows (tau_S = mu) and the uhat row
+    <sigmahat n, muh> = <g_N, muh>, plus the time-stepping hooks mass (u, v) = (hist_u, v) (mass a
+    Parameter, hist a GridFunction). Fluid (p_in given): lam = inf, the multipliers xi, rho of
+    elasticity.spaces(split=True), g_N = (p_in, 0, 0) on the inlet, uhat_y = uhat_z = 0 on inlet and
+    outlet; solid: uhat = 0 there. The dofs of the elements owning interface faces are global (the
+    coupling rows read them). For the coupling rows, the values of the fields at points (anywhere:
+    the element's polynomials) as operators on the element's volume dofs [sigma_P | enrichment
+    coefficients | u | gamma] and on the face's uhat dofs; P_m values are monomials(reference
+    coordinates) @ C, C the change of basis to NGSolve's shape functions."""
+
+    def __init__(self, mesh, k, mu, lam=float("inf"), p_in=None):
+        self.fluid = p_in is not None
+        self.mesh, self.k, self.mu = mesh, k, mu
+        owner = {}
+        for e in mesh.Elements(VOL):
+            vs = [v.nr for v in e.vertices]
+            for i in range(4):
+                owner[tuple(sorted(vs[:i] + vs[i + 1:]))] = e.nr
+        self.owner = {be.nr: owner[tuple(sorted(v.nr for v in be.vertices))] for be in mesh.Elements(BND)}
+        mask = mesh.Boundaries("interface").Mask()
+        self.faces = [(be.nr, np.array([mesh[v].point for v in be.vertices]))
+                      for be in mesh.Elements(BND) if mask[be.index]]
+        self.fes = el.spaces(mesh, k, "" if self.fluid else "inlet|outlet", split=self.fluid)[0]
+        self._promote()
+        trial, test = self.fes.TnT()
+        self.mass, self.hist = Parameter(0.0), GridFunction(self.fes)
+        self.a, self.f = BilinearForm(self.fes, condense=True), LinearForm(self.fes)
+        sigmahat_n = el.hdg_rows(self.a, self.f, trial, test, lam, mu, self.hist.components[3])
+        self.a += sigmahat_n * test[5] * dx(element_boundary=True) + self.mass * trial[3] * test[3] * dx
+        if self.fluid:
+            self.f += CF((p_in, 0, 0)) * test[5] * ds(skeleton=True, definedon=mesh.Boundaries("inlet"))
+        self.gf = GridFunction(self.fes)
+        g = self.gf.components
+        self.sigma, self.u = el.stress(*g[:3]), g[3]
+        self.pressure = -Trace(self.sigma) / 3
+        A = np.array(Integrate(el.compliance(CF((1,) + (0,) * 8, dims=(3, 3)), lam, mu), mesh)) / Integrate(CF(1), mesh)
+        self.c2 = -A[4]                                       # compliance = c1 sigma - c2 tr(sigma) I
+        self.c1 = A[0] + self.c2
+        B = el._basis3(mesh, self.fes.components[1].ndof // mesh.ne)
+        dofs = np.array([B[0].space.GetDofNrs(e) for e in mesh.Elements(VOL)])
+        self.nenr = len(B)
+        self._B = np.stack([Bm.vec.FV().NumPy()[dofs] for Bm in B], 1).reshape(mesh.ne, self.nenr, 9, -1)
+        self._scal = {m: L2(mesh, order=m) for m in (k, k + 1)}
+        self.facet_space = FacetFESpace(mesh, order=k)
+        self._geo, self._fgeo, self._C, self._Cf, self._lay = {}, {}, {}, {}, {}
+
+    def free(self):
+        """Free dofs (all, not only the coupling ones): without the Dirichlet uhat and, for the
+        fluid, the y, z components of uhat on inlet and outlet."""
+        fd = self.fes.FreeDofs(False)
+        if self.fluid:
+            fd = type(fd)(fd)
+            comp, start = self.fes.components[5], self.fes.Range(5).start
+            for be in _boundary_faces(self.mesh, "inlet|outlet")[1]:
+                dofs = comp.GetDofNrs(ElementId(BND, be))
+                nf = len(dofs) // 3
+                for c in (1, 2):
+                    for i in range(nf):
+                        if dofs[c * nf + i] >= 0:
+                            fd[start + dofs[c * nf + i]] = False
+        return np.array([i for i in range(self.fes.ndof) if fd[i]])
+
+    def _dofs(self, comp, eid):
+        start = self.fes.Range(comp).start
+        return [start + dof for dof in self.fes.components[comp].GetDofNrs(eid)]
+
+    def layout(self, e):
+        if e not in self._lay:
+            eid = ElementId(VOL, e)
+            sig, enr, u, rot = (self._dofs(c, eid) for c in (0, 1, 3, 4))
+            self._lay[e] = (np.array(sig + enr + u + rot),
+                            (0, len(sig), len(sig) + len(enr), len(sig) + len(enr) + len(u)))
+        return self._lay[e]
+
+    def shapes(self, e, P, m):
+        """The shape functions of L2(m) on element e at the points P."""
+        if (e, m) not in self._C:
+            if e not in self._geo:
+                p0, J = _affine(self.mesh.GetTrafo(ElementId(VOL, e)), 3)
+                self._geo[e] = (p0, np.linalg.inv(J))
+            Rr = _lattice(3, m)
+            fe = self._scal[m].GetFE(ElementId(VOL, e))
+            Phi = np.array([np.array(fe.CalcShape(*r)) for r in Rr])
+            self._C[e, m] = np.linalg.solve(_monomials(Rr, m), Phi)
+        p0, Ji = self._geo[e]
+        return _monomials((np.asarray(P) - p0) @ Ji.T, m) @ self._C[e, m]
+
+    def fields(self, e, P):
+        """sigma (Q, 3, 3, nL), u (Q, 3, nL), gamma (Q, 3, nL) at the points P."""
+        Q = len(P)
+        Ld, (o_s, o_e, o_u, o_r) = self.layout(e)
+        sh = self.shapes(e, P, self.k)
+        nv, nL = sh.shape[1], len(Ld)
+        sig, u, rot = np.zeros((Q, 3, 3, nL)), np.zeros((Q, 3, nL)), np.zeros((Q, 3, nL))
+        for i in range(3):
+            for j in range(3):
+                b = o_s + (3 * i + j) * nv
+                sig[:, i, j, b:b + nv] = sh
+            u[:, i, o_u + i * nv:o_u + (i + 1) * nv] = sh
+            rot[:, i, o_r + i * nv:o_r + (i + 1) * nv] = sh
+        enr = np.einsum("qa,mca->qcm", self.shapes(e, P, self.k + 1), self._B[e])
+        sig[:, :, :, o_e:o_e + self.nenr] = enr.reshape(Q, 3, 3, self.nenr)
+        return sig, u, rot
+
+    def grad_u_m(self, e, P, m):
+        """(Q, 3, nL): (A sigma + S(gamma)) m at P, S(gamma) m = m x gamma."""
+        sig, _, rot = self.fields(e, P)
+        out = self.c1 * np.einsum("qcjl,qj->qcl", sig, m)
+        out -= self.c2 * np.einsum("qjjl->ql", sig)[:, None, :] * m[:, :, None]
+        return out + np.cross(m[:, :, None], rot, axisa=1, axisb=1, axisc=1)
+
+    def facet(self, be, P):
+        """The facet basis (Q, nf) of boundary face be at P, its uhat dofs (3 nf) and the uhat
+        operator (Q, 3, 3 nf)."""
+        if be not in self._Cf:
+            p0, J = _affine(self.mesh.GetTrafo(ElementId(BND, be)), 2)
+            Rr = _lattice(2, self.k)
+            fe = self.facet_space.GetFE(ElementId(BND, be))
+            Phi = np.array([np.array(fe.CalcShape(*(list(r) + [0.0]))) for r in Rr])
+            self._fgeo[be] = (p0, np.linalg.pinv(J))
+            self._Cf[be] = (np.linalg.solve(_monomials(Rr, self.k), Phi), np.array(self._dofs(5, ElementId(BND, be))))
+        p0, Jp = self._fgeo[be]
+        C, dofs = self._Cf[be]
+        phi = _monomials((np.asarray(P) - p0) @ Jp.T, self.k) @ C
+        Q, nf = phi.shape
+        op = np.zeros((Q, 3, 3 * nf))
+        for c in range(3):
+            op[:, c, c * nf:(c + 1) * nf] = phi
+        return phi, dofs, op
+
+    def _promote(self):
+        """Make the local dofs of the elements owning interface faces global (the coupling rows
+        read them); every other element stays condensed."""
+        for be, _ in self.faces:
+            for dof in self.fes.GetDofNrs(ElementId(VOL, self.owner[be])):
+                if dof >= 0 and self.fes.CouplingType(dof) == COUPLING_TYPE.LOCAL_DOF:
+                    self.fes.SetCouplingType(dof, COUPLING_TYPE.WIREBASKET_DOF)
+
+
+# ---- the coupled run (ngsolve-tpm coupling.py: TPMFluidStructure, TransientTPMFluidStructure) --
+
+class TubeFSI:
+    """The two sides, the coupling rows, one factorisation and the time loop (condensed)."""
+
+    def __init__(self, mF, mS, k, dt):
+        self.time = Parameter(0.0)
+        p_in = IfPos(T_MAX - self.time, 0.5 * P_MAX * (1 - cos(2 * pi * self.time / T_MAX)), 0.0)
+        self.fluid, self.solid = Side(mF, k, MU_F, p_in=p_in), Side(mS, k, MU_S, LAM_S)
+        self.k, self.dt, self.t, self.steps = k, dt, 0.0, 0
+        phi = lambda X, Y, Z: sqrt(Y * Y + Z * Z) - R
+        self.I = pair(transfer_paths(mF, phi, facets=mF.Boundaries("interface")),
+                      transfer_paths(mS, lambda X, Y, Z: -phi(X, Y, Z), facets=mS.Boundaries("interface")))
+        self._coupling()
+        self._factor()
+        nF, nS = self.fluid.fes.ndof, self.solid.fes.ndof
+        self.uF0, self.aF0 = np.zeros(nF), np.zeros(nF)       # zero data: a_F(0) = 0 exactly
+        self.uS0, self.vS0, self.aS0 = np.zeros(nS), np.zeros(nS), np.zeros(nS)
+        npt = len(self.xbar)
+        self.dbar, self.vbar, self.abar = np.zeros((npt, 3)), np.zeros((npt, 3)), np.zeros((npt, 3))
+
+    def _coupling(self):
+        """Matrices of the traction rows (T1) and of the fluid / solid parts of the kinematic rows
+        (T2F, T2S); D2 (the kinematic data on the points xbar, point-major) and E (the extended
+        solid displacement uhat_S + TP_S at xbar); the fraction of each fluid face covered by the
+        pieces. Columns: fluid dofs, then solid dofs. The traction rows on the rule of the pieces of
+        the fluid faces, the kinematic rows on that of the solid faces (I.points, order 2k + 2)."""
+        F, S = self.fluid, self.solid
+        nF = self.fluid.fes.ndof
+        n = nF + self.solid.fes.ndof
+        xp, wp = np.polynomial.legendre.leggauss(self.k + 2)
+        xp, wp = 0.5 * (xp + 1), 0.5 * wp
+        blocks = {"T1": [], "T2F": [], "T2S": []}
+        D2, E, xbars, npt = [], [], [], 0
+
+        def trip(rows, cols, vals):
+            Rr = np.broadcast_to(rows[:, None], vals.shape)
+            C = np.broadcast_to(cols[None, :], vals.shape)
+            return Rr.ravel(), C.ravel(), vals.ravel()
+
+        def path(side, K, x_i, xbar):
+            m = xbar - x_i
+            return sum(w * side.grad_u_m(K, xbar + eta * (x_i - xbar), m) for eta, w in zip(xp, wp))
+
+        bnd = [{be.faces[0].nr: be.nr for be in side.mesh.Elements(BND)} for side in (F, S)]
+        covered = dict.fromkeys([be for be, _ in F.faces], 0.0)
+        for i in (1, 2):                                      # traction (fluid), kinematic (solid)
+            P = self.I.points(i, 2 * self.k + 2)
+            order = np.argsort(P.seg, kind="stable")
+            for q in np.split(order, np.flatnonzero(np.diff(P.seg[order])) + 1):
+                own, partner = (bnd[i - 1][P.facet[q[0]]], P.x[q]), (bnd[2 - i][P.pfacet[q[0]]], P.xp[q])
+                (beF, xF), (beS, xS) = (own, partner) if i == 1 else (partner, own)
+                xbar, w, Q = P.xbar[q], P.weight[q], len(q)
+                nu = -xbar * np.array([0.0, 1.0, 1.0]) / np.hypot(xbar[:, 1], xbar[:, 2])[:, None]
+                KF, KS = F.owner[beF], S.owner[beS]
+                LF, LS = F.layout(KF)[0], S.layout(KS)[0]
+                phiF, fdF, uhF = F.facet(beF, xF)
+                phiS, fdS, uhS = S.facet(beS, xS)
+                colsF, colsS = np.concatenate([LF, fdF]), nF + np.concatenate([LS, fdS])
+                if i == 1:
+                    # traction, n_F = -nu, n_S = nu
+                    sigF, sigS = F.fields(KF, xbar)[0], S.fields(KS, xbar)[0]
+                    uF, uS = F.fields(KF, xF)[1], S.fields(KS, xS)[1]
+                    opF = np.concatenate([-np.einsum("qcjl,qj->qcl", sigF, nu) - F.mu * uF, F.mu * uhF], axis=2)
+                    opS = np.concatenate([np.einsum("qcjl,qj->qcl", sigS, nu) - S.mu * uS, S.mu * uhS], axis=2)
+                    tw = w[:, None] * phiF
+                    rowsT1 = fdF.reshape(3, -1)
+                    for op, cols in ((opF, colsF), (opS, colsS)):
+                        vals = np.einsum("qi,qcm->cim", tw, op)
+                        blocks["T1"].append(trip(rowsT1.ravel(), cols, vals.reshape(-1, len(cols))))
+                    covered[beF] += w.sum()
+                    continue
+                # kinematic
+                opF2 = np.concatenate([path(F, KF, xF, xbar), uhF], axis=2)
+                opS2 = np.concatenate([path(S, KS, xS, xbar), uhS], axis=2)
+                sw = w[:, None] * phiS
+                rowsT2 = nF + fdS.reshape(3, -1)
+                for key, op, cols in (("T2F", opF2, colsF), ("T2S", opS2, colsS)):
+                    vals = np.einsum("qi,qcm->cim", sw, op)
+                    blocks[key].append(trip(rowsT2.ravel(), cols, vals.reshape(-1, len(cols))))
+                pc = npt + np.arange(Q)[:, None] * 3 + np.arange(3)[None, :]
+                shape = (3, rowsT2.shape[1], Q)
+                D2.append((np.broadcast_to(rowsT2[:, :, None], shape).ravel(),
+                           np.broadcast_to(pc.T[:, None, :], shape).ravel(),
+                           np.broadcast_to(sw.T[None, :, :], shape).ravel()))
+                E.append((np.broadcast_to(pc[:, :, None], opS2.shape).ravel(),
+                          np.broadcast_to(colsS[None, None, :], opS2.shape).ravel(), opS2.ravel()))
+                xbars.append(xbar)
+                npt += Q * 3
+        self.coverage = np.array([covered[be] / (0.5 * np.linalg.norm(np.cross(V[1] - V[0], V[2] - V[0])))
+                                  for be, V in F.faces])
+
+        def assemble(parts, shape):
+            return sp.csr_matrix((np.concatenate([p[2] for p in parts]),
+                                  (np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts]))),
+                                 shape=shape)
+
+        self.M = {key: assemble(v, (n, n)) for key, v in blocks.items()}
+        self.D2, self.E, self.xbar = assemble(D2, (n, npt)), assemble(E, (npt, n)), np.vstack(xbars)
+
+    @staticmethod
+    def _global_dofs(fes):
+        return np.array([i for i in range(fes.ndof)
+                         if fes.CouplingType(i) not in (COUPLING_TYPE.LOCAL_DOF, COUPLING_TYPE.UNUSED_DOF)])
+
+    def _factor(self):
+        """Both condensed matrices (Crank-Nicolson fluid, Newmark solid masses), the uhat rows of
+        the interface faces replaced by the coupling rows, factorised once (UMFPACK)."""
+        dt = self.dt
+        self.cdt = BETA / GAMMA * dt
+        self.fluid.mass.Set(RHO_F / (0.5 * dt))
+        self.solid.mass.Set(RHO_S / (BETA * dt * dt))
+        nF, nS = self.fluid.fes.ndof, self.solid.fes.ndof
+        blocks = []
+        for s in (self.fluid, self.solid):
+            with TaskManager():
+                s.a.Assemble()
+            G_ = self._global_dofs(s.fes)
+            r, c, v = s.a.mat.COO()
+            A_ = sp.csr_matrix((np.array(v), (np.array(r), np.array(c))), shape=(s.fes.ndof, s.fes.ndof))
+            blocks.append((A_[G_][:, G_], G_))
+        (SF, GF), (SS, GS) = blocks
+        C = (self.M["T1"] + self.cdt * self.M["T2F"] - self.M["T2S"]).tocsr()
+        G = np.concatenate([GF, nF + GS])
+        Cg = C[G][:, G]
+        if Cg.nnz != C.nnz:
+            raise RuntimeError("transmission rows touch condensed dofs")
+        keep = np.ones(nF + nS)
+        for side, off in ((self.fluid, 0), (self.solid, nF)):
+            rows = {dof for be, _ in side.faces for dof in side._dofs(5, ElementId(BND, be))}
+            keep[off + np.array(sorted(rows))] = 0.0
+        keepG = keep[G]
+        A = (sp.diags(keepG) @ sp.block_diag([SF, SS], format="csr") + Cg).tocsc()
+        free = np.concatenate([self.fluid.free(), nF + self.solid.free()])
+        gmap = -np.ones(nF + nS, dtype=int)
+        gmap[G] = np.arange(len(G))
+        freeG = gmap[free]
+        freeG = freeG[freeG >= 0]
+        Af = sp.coo_matrix(A[freeG][:, freeG])
+        mat = SparseMatrixd.CreateFromCOO(Af.row.astype(int).tolist(), Af.col.astype(int).tolist(),
+                                          Af.data.tolist(), Af.shape[0], Af.shape[1])
+        with TaskManager():
+            self._inv = mat.Inverse(inverse="umfpack")
+        self._v, self._w = mat.CreateColVector(), mat.CreateColVector()
+        self.A, self.G, self.GF, self.GS, self.keepG, self.freeG = A, G, GF, GS, keepG, freeG
+        self.ndof = len(freeG)
+
+    def step(self):
+        """One step t -> t + dt."""
+        dt, b, g = self.dt, BETA, GAMMA
+        t1 = self.t + dt
+        self.time.Set(t1)
+        self.fluid.hist.vec.FV().NumPy()[:] = RHO_F * (self.uF0 / (0.5 * dt) + self.aF0)
+        self.solid.hist.vec.FV().NumPy()[:] = RHO_S * ((self.uS0 + dt * self.vS0) / (b * dt * dt)
+                                                       + (0.5 - b) / b * self.aS0)
+        h0 = self.dbar + dt * (1 - b / g) * self.vbar + dt * dt * ((0.5 - b) - b * (1 - g) / g) * self.abar
+        rhs, xls = [], []
+        for s, G_ in ((self.fluid, self.GF), (self.solid, self.GS)):
+            with TaskManager():
+                s.f.Assemble()
+            fc, xl = s.f.vec.CreateVector(), s.f.vec.CreateVector()
+            fc.data = s.f.vec + s.a.harmonic_extension_trans * s.f.vec
+            xl.data = s.a.inner_solve * s.f.vec
+            rhs.append(fc.FV().NumPy()[G_])
+            xls.append(xl.FV().NumPy().copy())
+        bG = np.concatenate(rhs) * self.keepG - (self.D2 @ h0.ravel())[self.G]
+        xg = np.zeros(len(self.G))                            # zero Dirichlet data
+        self._v.FV().NumPy()[:] = bG[self.freeG]
+        self._w.data = self._inv * self._v
+        xg[self.freeG] = self._w.FV().NumPy()
+        out = []
+        for s, G_, xl, off in ((self.fluid, self.GF, xls[0], 0), (self.solid, self.GS, xls[1], len(self.GF))):
+            gf = s.gf
+            gf.vec[:] = 0.0
+            gf.vec.FV().NumPy()[G_] = xg[off:off + len(G_)]
+            gf.vec.data += s.a.harmonic_extension * gf.vec
+            gf.vec.FV().NumPy()[:] += xl
+            out.append(gf.vec.FV().NumPy().copy())
+        uF1, uS1 = out
+        self.aF0 = (uF1 - self.uF0) / (0.5 * dt) - self.aF0
+        self.uF0 = uF1
+        aS1 = (uS1 - self.uS0 - dt * self.vS0) / (b * dt * dt) - (0.5 - b) / b * self.aS0
+        self.vS0 = self.vS0 + dt * ((1 - g) * self.aS0 + g * aS1)
+        self.aS0, self.uS0 = aS1, uS1
+        d1 = (self.E @ np.concatenate(out)).reshape(self.dbar.shape)
+        a1 = (d1 - self.dbar - dt * self.vbar) / (b * dt * dt) - (0.5 - b) / b * self.abar
+        self.vbar = self.vbar + dt * ((1 - g) * self.abar + g * a1)
+        self.abar, self.dbar = a1, d1
+        self.t, self.steps = t1, self.steps + 1
+
+
+# ---- output (ngsolve-tpm meddahi_ex3.py: sample, sample_ring, sample_sigma, write_vtk) ---------
+
+def von_mises(sigma):
+    s = sigma - Trace(sigma) / 3 * Id(3)
+    return sqrt(1.5 * InnerProduct(s, s))
+
+
+def sample(run, length=L, n=201):
+    """On the axis (x, 0, 0): pressure, |u_F|, u_F,x; on (x, 0.55, 0) in the wall: u_y and the von
+    Mises stress; the solid displacement on the lines r = 0.55 at 0, 90, 180, 270 degrees
+    (n, 4, 3); the transferred solid displacement u_y at the points xbar with |theta| < 0.08."""
+    mF, mS = run.fluid.mesh, run.solid.mesh
+    xs = np.linspace(1e-6, length - 1e-6, n)
+    ptsF = mF(xs, np.zeros(n), np.zeros(n))
+    ptsS = mS(xs, 0.55 * np.ones(n), np.zeros(n))
+    out = dict(x=xs, pressure=np.array(run.fluid.pressure(ptsF)).ravel(),
+               speed=np.array(Norm(run.fluid.u)(ptsF)).ravel(),
+               ux=np.array(run.fluid.u(ptsF)).reshape(n, 3)[:, 0],
+               uy=np.array(run.solid.u(ptsS)).reshape(n, 3)[:, 1],
+               von_mises=np.array(von_mises(run.solid.sigma)(ptsS)).ravel())
+    ring = []
+    for th in (0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi):
+        pts = mS(xs, 0.55 * np.cos(th) * np.ones(n), 0.55 * np.sin(th) * np.ones(n))
+        ring.append(np.array(run.solid.u(pts)).reshape(n, 3))
+    out["u_ring"] = np.stack(ring, axis=1)
+    P = run.xbar
+    sel = np.abs(np.arctan2(P[:, 2], P[:, 1])) < 0.08
+    order = np.argsort(P[sel, 0])
+    out["x_sigma"], out["uy_sigma"] = P[sel, 0][order], run.dbar[sel, 1][order]
+    return out
+
+
+def write_vtk(run, out, tag):
+    k = run.k
+    uF, uS, s = run.fluid.u, run.solid.u, run.solid.sigma
+    VTKOutput(run.fluid.mesh, coefs=[uF, Norm(uF), run.fluid.pressure], names=["velocity", "speed", "pressure"],
+              filename=os.path.join(out, f"fluid_{tag}"), subdivision=max(k - 1, 0)).Do()
+    VTKOutput(run.solid.mesh, coefs=[uS, Norm(uS), von_mises(s), von_mises(0.5 * (s + s.trans)),
+                                     Norm(0.5 * (s - s.trans))],
+              names=["displacement", "displacement_magnitude", "von_mises", "von_mises_sym", "skew_norm"],
+              filename=os.path.join(out, f"solid_{tag}"), subdivision=max(k - 1, 0)).Do()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    p.add_argument("--order", type=int, default=2)
+    p.add_argument("--h", type=float, default=0.25, help="fluid mesh size (default 0.25)")
+    p.add_argument("--h-solid", type=float, default=0.18, help="solid mesh size (default 0.18)")
+    p.add_argument("--dt", type=float, default=1e-4)
+    p.add_argument("--T", type=float, default=0.012)
+    p.add_argument("--steps", type=int, default=None, help="stop after this many steps (smoke test)")
+    p.add_argument("--vtk", action="store_true", help="write VTK fields at the output times")
+    p.add_argument("--out", default="results_hemodynamics_3d")
+    a = p.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    t0 = time.time()
+    mF, mS = tube_meshes(a.h, a.h_solid)
+    mF.ngmesh.Save(os.path.join(a.out, "fluid_mesh.vol.gz"))
+    mS.ngmesh.Save(os.path.join(a.out, "solid_mesh.vol.gz"))
+    run = TubeFSI(mF, mS, a.order, a.dt)
+    print(f"k = {a.order}, h = {a.h}, h_S = {a.h_solid}, dt = {a.dt}: fluid {mF.ne} tets, solid {mS.ne} tets, "
+          f"{run.ndof} global unknowns, min coverage {run.coverage.min():.12f}; setup {time.time() - t0:.0f} s",
+          flush=True)
+    snaps = {round(s / a.dt) for s in SNAPSHOT_TIMES}
+    nsteps = round(a.T / a.dt) if a.steps is None else a.steps
+    for n in range(1, nsteps + 1):
+        ts = time.time()
+        run.step()
+        if n <= 3 or n % 10 == 0:
+            print(f"step {n}: t = {run.t:.4e}, {time.time() - ts:.1f} s", flush=True)
+        if n in snaps:
+            s = sample(run)
+            np.savez(os.path.join(a.out, f"ex3_k{a.order}_h{a.h}_t{run.t:.3f}.npz"), **s,
+                     dofs_fluid=run.fluid.gf.vec.FV().NumPy().copy(), dofs_solid=run.solid.gf.vec.FV().NumPy().copy())
+            print(f"  t = {run.t:.3f}: max pressure on axis {s['pressure'].max():.3e}, max |u_y| at r = 0.55 "
+                  f"{np.abs(s['uy']).max():.3e}, max |u_F| on axis {s['speed'].max():.3e}, max von Mises at "
+                  f"r = 0.55 {s['von_mises'].max():.3e}", flush=True)
+            if a.vtk:
+                write_vtk(run, a.out, f"step{n:04d}")
+    print(f"total {time.time() - t0:.0f} s")
+
+
+if __name__ == "__main__":
+    main()
