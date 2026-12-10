@@ -90,8 +90,13 @@ def background_mesh(h, DF=None, DS=None, grid="right", R=0.0):
     return Mesh(m)
 
 
+A = 4.0      # Sigma: y = 0.5 - R exp(-A (x - 3)^2); the paper's A = 4 (experiments.tex:188). MATLAB's
+             # pulsatile runs (study_stenosis.m tu_wall(R, 0.375)) have A = 1/0.375^2.
+
+
 def stenosis_phi(R):
-    return lambda X, Y: 0.5 - R * exp(-4 * (X - 3) ** 2) - Y
+    a = A
+    return lambda X, Y: 0.5 - R * exp(-a * (X - 3) ** 2) - Y
 
 
 def carve(h, R, grid="right"):
