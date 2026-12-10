@@ -17,8 +17,8 @@ ends wall_in, wall_out); zero initial state. Time: FSITransient (theta-scheme fl
 Euler step, Newmark solid), dt = 1e-4 in the paper. Convection: beta = u_F^n (MATLAB
 hemodynamics.m:530-535); the fluid stabilisation tau_F = 1 + rho_F W0_MAX/(2 mu_F) = 367.8
 (MATLAB's recipe for convection = true, hemodynamics.m:178-183, U the peak inflow speed), the
-solid tau_S mu_S = 1 (hemodynamics.py). The P_k part of the stresses in the transferred rows
-(full=False, as the rigid-wall runs; FSITransient's default and MATLAB: the whole stress).
+solid tau_S mu_S = 1 (hemodynamics.py). The whole stress in the transferred rows (full=True,
+FSITransient's default and MATLAB; Jaime, 2026-12-10); --transfer pk keeps only its P_k part.
 
 Recorded: ||U|| after every step, and at the snapshot steps the axis flow and pressure
 (hemodynamics.flow_profile, pressure_profile), the displacement of the outer wall y = 0.6
@@ -91,7 +91,7 @@ def two_domain_mesh(h, R):
     return mesh, DF, ~DF, W
 
 
-def setup(h, order, dt, R, mat=hd.MATERIAL, full=False, solver="superlu", tau_F=TAU_F, tau_I=None,
+def setup(h, order, dt, R, mat=hd.MATERIAL, full=True, solver="superlu", tau_F=TAU_F, tau_I=None,
           family="interpolating"):
     """The FSITransient run at rest; run.R, run.h, run.D (= D_F) for stenosis_ns.wall_shear.
     tau_I: the fluid tau on Gamma_h^F only (MATLAB fluid_tau_interface; tupuls_R0p10_f3 has
@@ -120,7 +120,7 @@ def profiles(run):
     return dict(sc.profiles(run), wss=(X, tau))
 
 
-def march(h, order, dt, nsteps, R, every, log=print, full=False, checkpoint=None, tau_F=TAU_F, tau_I=None,
+def march(h, order, dt, nsteps, R, every, log=print, full=True, checkpoint=None, tau_F=TAU_F, tau_I=None,
           family="interpolating"):
     """checkpoint(run, norms, snaps, status): called after each snapshot (writes the partial
     result, so a run stopped by its wall-time limit keeps what it reached)."""
@@ -182,7 +182,7 @@ if __name__ == "__main__":
     p.add_argument("--dt", type=float, default=1e-4)
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--every", type=int, default=50, help="profiles every so many steps")
-    p.add_argument("--transfer", choices=("pk", "full"), default="pk")
+    p.add_argument("--transfer", choices=("pk", "full"), default="full")
     p.add_argument("--family", choices=("interpolating", "carved"), default="interpolating")
     p.add_argument("--width", type=float, default=0.5, help="Sigma: 0.5 - R exp(-((x - 3)/width)^2); MATLAB pulsatile 0.375")
     p.add_argument("--tau-F", type=float, default=TAU_F, help="fluid tau (MATLAB fluid_tau)")
