@@ -117,6 +117,14 @@ def test_time_order_cn_control(k):
     assert min(eocs(k, "cn")) > 1.8
 
 
+@pytest.mark.parametrize("k", [1, 2])
+def test_time_order_bdf2(k):
+    """BDF2 fluid after one Euler step: second order in every error, the algebraic ones included
+    (BDF2 damps the O(dt) pressure error of the Euler start, the trapezoid carries it)."""
+    r = eocs(k, "bdf2")
+    assert min(r) > 1.8
+
+
 def test_time_order_euler_control():
     assert all(0.85 < v < 1.15 for v in eocs(1, "euler-all"))
 

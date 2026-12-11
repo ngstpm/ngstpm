@@ -44,7 +44,11 @@ Differences from MATLAB (followed otherwise):
   +FluidStructureCoupling/initial_state.m:105-109). Identical (zero) in the benchmark.
 - start="cn" (control): Crank-Nicolson from step 1 from the projected exact fluid acceleration
   (as tests/test_fsi_transient_polynomial.m:51-54, whose a_F^0 is computed); start="euler-all":
-  backward Euler at every step (control).
+  backward Euler at every step (control); start="bdf2": one backward Euler step, then BDF2 in the
+  fluid, (rho_F/dt) (3 u^{n+1} - 4 u^n + u^{n-1})/2 (the left-hand side of the theta-scheme at
+  theta = 2/3, the history M_F (4 u^n - u^{n-1})/(2 dt)), the solid Newmark as above; for the
+  Dirichlet-type transfer across O(h) gaps (navier_stokes_transient.py, stability), whose
+  semi-discrete operator can have eigenvalues of positive real part that CN amplifies at any dt.
   Observed consequences of the scheme (not of the port): with the Euler start and u_F''(0) != 0
   the O(dt) pressure error of the Euler step is carried by the trapezoid undamped with
   alternating sign, so sigma_F and p are first order in dt (the rest second order); the CN start
@@ -176,8 +180,8 @@ class FSITransient:
             free = free_components(fes, table, free, comp)
         self.free = free
         self.gfu = GridFunction(fes)
-        self.U, self.V, self.A = (self.gfu.vec.CreateVector() for _ in range(3))
-        for v in (self.U, self.V, self.A):
+        self.U, self.V, self.A, self.Uold = (self.gfu.vec.CreateVector() for _ in range(4))
+        for v in (self.U, self.V, self.A, self.Uold):
             v[:] = 0
         n = fes.ndof
         self.F = np.zeros(n, dtype=bool)
@@ -185,7 +189,7 @@ class FSITransient:
             self.F[np.array(list(fes.Range(c)), dtype=int)] = True
         self.S = ~self.F
         self.factorizations, self.thetas, self.time, self.steps = 0, [], 0.0, 0
-        self._theta = None
+        self._theta, self._bdf2 = None, False
 
     # ---- linear algebra ----------------------------------------------------------------------
     def factor(self, theta):
@@ -212,7 +216,10 @@ class FSITransient:
         b = self.load.vec.CreateVector()
         tmp = self.load.vec.CreateVector()
         b.data = self.load.vec
-        tmp.data = (1 / (th * dt)) * self.U + ((1 - th) / th) * self.A
+        if self._bdf2:
+            tmp.data = (2 / dt) * self.U - (1 / (2 * dt)) * self.Uold
+        else:
+            tmp.data = (1 / (th * dt)) * self.U + ((1 - th) / th) * self.A
         b.data += self.MF.mat * tmp
         tmp.data = (1 / (BETA * dt ** 2)) * self.U + (1 / (BETA * dt)) * self.V + ((0.5 - BETA) / BETA) * self.A
         b.data += self.MS.mat * tmp
@@ -220,8 +227,11 @@ class FSITransient:
         b.data -= self.alpha * (self.K2.mat * tmp)
         return b
 
-    def step(self, theta):
-        """One step to t^{n+1} with the fluid theta (refactorises if theta changes)."""
+    def step(self, theta, bdf2=False):
+        """One step to t^{n+1} with the fluid theta (refactorises if theta changes); bdf2: the
+        fluid BDF2 step (theta must be 2/3, the step needs u^{n-1} in Uold)."""
+        assert not bdf2 or theta == 2 / 3
+        self._bdf2 = bdf2
         if self.convection:                  # beta = u_F^n: a new matrix every step
             self.beta.vec.FV().NumPy()[:] = self.U.FV().NumPy()[np.array(list(self.fes.Range(3)), dtype=int)]
             self.factor(theta)
@@ -236,29 +246,37 @@ class FSITransient:
         b.data -= self.lhs.mat * gfu.vec
         gfu.vec.data += self.lhs.harmonic_extension * gfu.vec
         gfu.vec.data += self.Ainv_full * b
-        self.update(gfu.vec, theta)
+        self.update(gfu.vec, theta, bdf2)
         self.time += self.dt
         self.steps += 1
         self.thetas.append(theta)
 
-    def update(self, x, theta):
-        """The state after a step: fluid acceleration (theta-scheme), solid Newmark."""
+    def update(self, x, theta, bdf2=False):
+        """The state after a step: fluid acceleration (theta-scheme or BDF2), solid Newmark;
+        Uold := the previous U."""
         dt = self.dt
-        X, U, V, A = (v.FV().NumPy() for v in (x, self.U, self.V, self.A))
+        X, U, V, A, U0 = (v.FV().NumPy() for v in (x, self.U, self.V, self.A, self.Uold))
         F, S = self.F, self.S
-        A[F] = (X[F] - U[F]) / (theta * dt) - ((1 - theta) / theta) * A[F]
+        if bdf2:
+            A[F] = (3 * X[F] - 4 * U[F] + U0[F]) / (2 * dt)
+        else:
+            A[F] = (X[F] - U[F]) / (theta * dt) - ((1 - theta) / theta) * A[F]
         a1 = (X[S] - U[S] - dt * V[S]) / (BETA * dt ** 2) - ((0.5 - BETA) / BETA) * A[S]
         V[S] += dt * ((1 - GAMMA) * A[S] + GAMMA * a1)
         A[S] = a1
+        U0[:] = U
         U[:] = X
 
     def march(self, nsteps, start="euler", monitor=None):
         """nsteps steps; start: "euler" (theta = 1 at step 1, then 1/2), "cn" (1/2 from step 1,
-        needs the fluid acceleration in A), "euler-all" (theta = 1 throughout). monitor(self)
-        after each step."""
+        needs the fluid acceleration in A), "euler-all" (theta = 1 throughout), "bdf2" (theta = 1 at
+        step 1, then the fluid BDF2). monitor(self) after each step."""
         for n in range(nsteps):
-            theta = 1.0 if start == "euler-all" or (start == "euler" and self.steps == 0) else 0.5
-            self.step(theta)
+            if start == "bdf2" and self.steps > 0:
+                self.step(2 / 3, bdf2=True)
+            else:
+                theta = 1.0 if start == "euler-all" or (start in ("euler", "bdf2") and self.steps == 0) else 0.5
+                self.step(theta)
             if monitor is not None:
                 monitor(self)
 
