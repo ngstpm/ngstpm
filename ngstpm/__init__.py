@@ -34,6 +34,7 @@ from ngsolve.comp import ProxyFunction
 
 from ._ngstpm import ComponentSpace, Extrapolate, Leaves, OwnElements, SideEval
 from .curves import BSplineCurve, ParametricCurve, PointCloud
+from .extended import extended_elements
 from .geometry import boundary_ds, boundary_facets, interior_ds, restrict, snapped_domains, unfitted_domain
 from .snapping import mesh_snapping
 from .interface import Interface, pair
@@ -41,7 +42,7 @@ from .paths import TransferPath, normal, transfer_paths
 from .plot import plot
 
 __all__ = ["BSplineCurve", "Interface", "ParametricCurve", "PointCloud", "TransferPath", "boundary_ds",
-           "boundary_facets", "interior_ds", "mesh_snapping", "normal", "pair", "plot", "restrict", "shifted_eval", "snapped_domains",
+           "boundary_facets", "extended_elements", "interior_ds", "mesh_snapping", "normal", "pair", "plot", "restrict", "shifted_eval", "snapped_domains",
            "transfer_paths", "unfitted_domain"]
 
 

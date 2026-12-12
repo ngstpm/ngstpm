@@ -1,0 +1,356 @@
+"""Extended boundary elements for the X-TPM-HDG Neumann closure: geometry and guard.
+
+Each element K with a facet F on Gamma_h is extended by the gap region
+G_F = {Phi_F(xi, s) = x(xi) + s (X_F(xi) - x(xi)) : xi, s in [0, 1]}, x(xi) the
+point of F and X_F the end of the transfer path from it. Gamma_F = X_F([0, 1])
+is the image of F on Gamma, and the side S at a vertex v of Gamma_h is the path
+from v, shared by the gap regions of the two facets meeting there.
+
+Limits: 2D only; transfer paths of kind "closest" (explicit geometries) or
+"quasi-normal" (level sets). Folded gap regions (a gap Jacobian <= 0) make the
+method fail: check() reports them, require_valid() refuses them.
+"""
+
+import numpy as np
+from numpy.polynomial import legendre as L
+from ngsolve import VOL, BitArray, ElementId
+
+from .paths import _Ray
+
+KINDS = ("closest", "quasi-normal")
+WARN_DEPTH_KAPPA, WARN_DIST_H, WARN_ANGLE = 0.5, 1e-3, 5.0     # thresholds of the guard's warnings
+
+
+def _gauss01(n):
+    t, w = L.leggauss(n)
+    return (t + 1) / 2, w / 2
+
+
+def _lobatto01(m):
+    """The m + 1 Gauss-Lobatto nodes on [0, 1], end points included (exactly 0 and 1)."""
+    t = np.concatenate([[-1.0], np.sort(L.Legendre.basis(m).deriv().roots().real), [1.0]])
+    return (t + 1) / 2
+
+
+def _cross(a, b):
+    return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+def extended_elements(p, order, geometry_order=None, pieces=1, allow_folds=False):
+    """The extended elements of the TransferPath p (2D; kinds "closest" and
+    "quasi-normal"), for spaces of polynomial degree order (k).
+
+    From p only mesh, elements, facets, geo and kind are used: the paths are
+    evaluated pointwise (geo.closest for an explicit geometry, the Newton ray of
+    the level set otherwise), not taken from p's fitted fields. For each facet F
+    of Gamma_h, X_F is the continuous interpolant of degree geometry_order
+    (m, default k + 3) on `pieces` equal sub-intervals of F, at Gauss-Lobatto
+    nodes; the end nodes are the paths from the mesh vertices, each evaluated once,
+    so the two facets at a vertex share its path. Gamma_F is the curve X_F,
+    within O(h^(m+1)) of Gamma.
+
+    allow_folds: stored; require_valid() (called by the measures) raises on a
+    FAIL of check() unless it is True. Folded gap regions make the method fail.
+    """
+    return ExtendedElements(p, order, geometry_order, pieces, allow_folds)
+
+
+class ExtendedElements:
+    """Geometry of the extended elements, built once (see extended_elements).
+
+    elements   BitArray of the boundary elements (owners of facets of Gamma_h);
+    facets     BitArray of the facets of Gamma_h;
+    Per facet i of Gamma_h (arrays in increasing facet number):
+      facet_nr[i], owner[i], ends[i] = (va, vb) vertex numbers, A[i], B[i] their points,
+      normal[i] the unit outward normal of the owner on F, sign[i] = sign((B - A) x normal),
+      coef[i] (pieces, m + 1, 2) Legendre coefficients of X_F on each piece (xi from A to B);
+    vertices   structured array, one row per vertex of Gamma_h: vertex, point, d (path
+               vector from it), nfacet, facets (2,), owners (2,) (facet indices and
+               elements, -1 where there are fewer than two; the first two if more);
+    sides      structured array, one row per side: vertex, point, d, a, b (elements), fa,
+               fb (their facet indices); vertices whose two facets have the same owner,
+               and paths of zero length, have no side.
+    """
+
+    def __init__(self, p, order, geometry_order=None, pieces=1, allow_folds=False):
+        if p.mesh.dim != 2:
+            raise ValueError("extended_elements: 2D only")
+        if p.kind not in KINDS:
+            raise ValueError(f"extended_elements: paths of kind {p.kind!r} are not supported; supported: {KINDS}")
+        self.mesh, self.kind, self.geo = p.mesh, p.kind, p.geo
+        self.order, self.pieces, self.allow_folds = order, pieces, allow_folds
+        self.m = order + 3 if geometry_order is None else geometry_order
+        self.nxi, self.ns, self.nside = (order + 1) * self.m + 2, order + 3, order + 2   # quadrature sizes
+        mesh, D = p.mesh, p.elements
+        self._ray = None if self.kind == "closest" else _Ray(mesh, p.geo, 1e-12, 50)
+        V = np.array([v.point for v in mesh.vertices])[:, :2]
+        self.facets = BitArray(p.facets)
+        nr, owner, ends = [], [], []
+        for f in mesh.facets:
+            if p.facets[f.nr]:
+                nr.append(f.nr)
+                owner.append([e.nr for e in f.elements if D[e.nr]][0])
+                ends.append([v.nr for v in f.vertices])
+        self.facet_nr, self.owner, self.ends = np.array(nr, int), np.array(owner, int), np.array(ends, int).reshape(-1, 2)
+        self.elements = BitArray(mesh.ne)
+        self.elements.Clear()
+        for K in self.owner:
+            self.elements[int(K)] = True
+        self.A, self.B = V[self.ends[:, 0]], V[self.ends[:, 1]]
+        t = self.B - self.A
+        nF = np.column_stack((t[:, 1], -t[:, 0])) / np.linalg.norm(t, axis=1)[:, None]
+        cen = np.array([V[[v.nr for v in mesh[ElementId(VOL, int(K))].vertices]].mean(0) for K in self.owner])
+        cen = cen.reshape(-1, 2)
+        flip = np.sum(nF * ((self.A + self.B) / 2 - cen), axis=1) < 0
+        nF[flip] *= -1
+        self.normal, self.sign = nF, np.sign(_cross(t, nF))
+        self._centroids = cen
+        self._build_maps()
+        self._build_vertices_and_sides()
+        self._report = None
+
+    # ---------------------------------------------------------------- paths ----
+    def _ends(self, P):
+        """End points of the paths from the points P, one call (Newton for a level set)."""
+        if self.kind == "closest":
+            return np.asarray(self.geo.closest(P)[0], dtype=float)[:, :2]
+        return self._ray.closest(P)[0]
+
+    def _build_maps(self):
+        m, npc, nf = self.m, self.pieces, len(self.facet_nr)
+        lob = _lobatto01(m)
+        inner_xi = np.concatenate([(j + lob[1:-1]) / npc for j in range(npc)] + [np.arange(1, npc) / npc])
+        vpath = {}                     # vertex number -> end of its path, evaluated once
+        groups, seen = [], set()
+        for i in range(nf):
+            nv = [int(v) for v in self.ends[i] if int(v) not in seen]
+            seen.update(nv)
+            P = np.vstack([self._point(v) for v in nv] + [self._x(i, inner_xi)])
+            groups.append((nv, P))
+        if self.kind == "closest":     # vectorised: one call for all points
+            allP = np.vstack([P for _, P in groups])
+            allX = self._ends(allP)
+            out, o = [], 0
+            for nv, P in groups:
+                out.append(allX[o:o + len(P)])
+                o += len(P)
+        else:                          # the ray's tolerance is relative to the size of the group: one facet
+            out = [self._ends(P) for _, P in groups]
+        nodes = []
+        for (nv, _), Xg in zip(groups, out):
+            for j, v in enumerate(nv):
+                vpath[v] = Xg[j]
+            nodes.append(Xg[len(nv):])
+        self._vpath = vpath
+        Vm = L.legvander(2 * lob - 1, m)
+        self.coef = np.zeros((nf, npc, m + 1, 2))
+        ni = len(lob) - 2
+        for i in range(nf):
+            Xi = nodes[i]
+            brk = [vpath[int(self.ends[i, 0])]] + list(Xi[npc * ni:]) + [vpath[int(self.ends[i, 1])]]
+            for j in range(npc):
+                Xn = np.vstack([brk[j], Xi[j * ni:(j + 1) * ni], brk[j + 1]])
+                self.coef[i, j] = np.linalg.solve(Vm, Xn)
+
+    def _point(self, v):
+        return np.array(self.mesh.vertices[int(v)].point)[:2]
+
+    def _build_vertices_and_sides(self):
+        at = {}
+        for i, (va, vb) in enumerate(self.ends):
+            at.setdefault(int(va), []).append(i)
+            at.setdefault(int(vb), []).append(i)
+        vt = np.dtype([("vertex", int), ("point", float, 2), ("d", float, 2), ("nfacet", int),
+                       ("facets", int, 2), ("owners", int, 2)])
+        st = np.dtype([("vertex", int), ("point", float, 2), ("d", float, 2), ("a", int), ("b", int),
+                       ("fa", int), ("fb", int)])
+        verts, sides = [], []
+        for v in sorted(at):
+            fs = at[v]
+            P = self._point(v)
+            d = self._vpath[v] - P
+            two = (fs + [-1, -1])[:2]
+            own = [int(self.owner[i]) if i >= 0 else -1 for i in two]
+            verts.append((v, P, d, len(fs), two, own))
+            if len(fs) == 2 and own[0] != own[1] and np.linalg.norm(d) > 0:
+                sides.append((v, P, d, own[0], own[1], two[0], two[1]))
+        self.vertices = np.array(verts, dtype=vt)
+        self.sides = np.array(sides, dtype=st)
+
+    # ------------------------------------------------------------ the maps ----
+    def _x(self, i, xi):
+        return np.outer(1 - xi, self.A[i]) + np.outer(xi, self.B[i])
+
+    def _pw(self, i, xi, deriv=0):
+        """X_F (deriv 0) or its derivatives in xi at the points xi of [0, 1], facet i."""
+        xi = np.asarray(xi, dtype=float)
+        npc = self.pieces
+        j = np.minimum((xi * npc).astype(int), npc - 1)
+        t = xi * npc - j
+        out = np.zeros((len(xi), 2))
+        for jj in range(npc):
+            sel = j == jj
+            if sel.any():
+                c = L.legder(self.coef[i, jj], deriv) * (2 * npc) ** deriv if deriv else self.coef[i, jj]
+                out[sel] = L.legval(2 * t[sel] - 1, c).T
+        return out
+
+    def X(self, i, xi):
+        """Points X_F(xi) of Gamma_F, facet i."""
+        return self._pw(i, xi)
+
+    def rule(self, n=None):
+        """Gauss rule on [0, 1] with n points per piece (default the facet size
+        (k + 1) m + 2), composite over the pieces of X_F."""
+        n = self.nxi if n is None else n
+        t, w = _gauss01(n)
+        npc = self.pieces
+        return np.concatenate([(j + t) / npc for j in range(npc)]), np.concatenate([w / npc] * npc)
+
+    # ---------------------------------------------------------- quadrature ----
+    def gap_quad(self, i):
+        """Gap region of facet i: points (n, 2), signed weights (n,) and the
+        signed Jacobian (n,) sign * det dPhi_F, with n = ((k + 1) m + 2) * pieces
+        * (k + 3) (path index fastest-varying last: blocks of facet points per s).
+        sum(weights * f(points)) is int_{G_F} f, signed (negative where folded)."""
+        xi, wx = self.rule()
+        s, ws = _gauss01(self.ns)
+        x, Xp, dX = self._x(i, xi), self.X(i, xi), self._pw(i, xi, 1)
+        t = self.B[i] - self.A[i]
+        Ps = Xp - x
+        P = np.vstack([x + sj * Ps for sj in s])
+        J = self.sign[i] * np.concatenate([_cross(t + sj * (dX - t), Ps) for sj in s])
+        W = np.concatenate([wx * wj for wj in ws])
+        return P, J * W, J
+
+    def gamma_quad(self, i):
+        """Gamma_F of facet i: points X_F (n, 2), the normal times dl (n, 2),
+        outward of the extended element, and dl (n,); n = ((k + 1) m + 2) * pieces."""
+        xi, wx = self.rule()
+        dX = self._pw(i, xi, 1)
+        N = -self.sign[i] * np.column_stack((dX[:, 1], -dX[:, 0])) * wx[:, None]
+        return self.X(i, xi), N, np.linalg.norm(N, axis=1)
+
+    def side_quad(self, j):
+        """Side j: points (k + 2, 2), weights (k + 2,) (Gauss on [0, 1] times the
+        length), the unit normal (2,) from element a to element b, and the length."""
+        S = self.sides[j]
+        s, ws = _gauss01(self.nside)
+        d = S["d"]
+        ln = np.linalg.norm(d)
+        i = S["fa"]
+        end = int(self.ends[i, 1] == S["vertex"])          # the side at end B (1) or A (0) of facet fa
+        base = self.sign[i] * np.array([d[1], -d[0]]) / ln
+        return S["point"] + np.outer(s, d), ws * ln, base if end else -base, ln
+
+    # --------------------------------------------------------------- guard ----
+    def check(self):
+        """GuardReport (verdict "PASS" | "WARN" | "FAIL", with its reasons).
+
+        FAIL: a gap Jacobian <= 0 at a gap quadrature point (fold); a vertex of
+        Gamma_h with a number of facets of Gamma_h other than two (also where
+        Gamma_h meets the mesh boundary); an element with all its facets on Gamma_h.
+        WARN: depth * kappa > 0.5 (depth: the largest gap |X_F - x| at the facet
+        rule points; kappa: the largest curvature of the curves X_F there, a
+        substitute for the curvature of Gamma); a point of Gamma_F farther than
+        1e-3 h from Gamma (|phi| / |grad phi| for a level set); an angle above 5
+        degrees between the normal of Gamma_F and that of Gamma. h is the largest
+        diameter of the boundary elements.
+        """
+        if self._report is None:
+            self._report = self._check()
+        return self._report
+
+    def require_valid(self):
+        """Raise RuntimeError, with the reasons, if check() is FAIL and allow_folds is False."""
+        r = self.check()
+        if r.verdict == "FAIL" and not self.allow_folds:
+            raise RuntimeError("extended elements: the guard fails (" + "; ".join(r.fail)
+                               + "); pass allow_folds=True to proceed anyway")
+
+    def _check(self):
+        V = np.array([v.point for v in self.mesh.vertices])[:, :2]
+        h = 0.0
+        for K in set(self.owner.tolist()):
+            P = V[[v.nr for v in self.mesh[ElementId(VOL, int(K))].vertices]]
+            h = max(h, max(np.linalg.norm(P[a] - P[b]) for a in range(3) for b in range(a)))
+        jmin, folded, nneg, ntot = np.inf, [], 0, 0
+        ftest_min, nftest, depth, kappa = np.inf, 0, 0.0, 0.0
+        Xg_all, N_all = [], []
+        xi, _ = self.rule()
+        for i in range(len(self.facet_nr)):
+            _, _, J = self.gap_quad(i)
+            Jmax = np.abs(J).max()
+            jmin = min(jmin, (J / Jmax).min() if Jmax > 0 else 0.0)
+            nneg += int(np.sum(J <= 0))
+            ntot += len(J)
+            if (J <= 0).any():
+                folded.append(int(self.facet_nr[i]))
+            d = self.X(i, xi) - self._x(i, xi)
+            nd = np.linalg.norm(d, axis=1)
+            ok = nd > 1e-12 * h
+            if ok.any():
+                c = (d[ok] @ self.normal[i]) / nd[ok]
+                ftest_min = min(ftest_min, c.min())
+                nftest += int((c <= 0).any())
+            depth = max(depth, nd.max())
+            d1, d2 = self._pw(i, xi, 1), self._pw(i, xi, 2)
+            kappa = max(kappa, (np.abs(_cross(d1, d2)) / np.linalg.norm(d1, axis=1) ** 3).max())
+            Xg, N, dl = self.gamma_quad(i)
+            Xg_all.append(Xg)
+            N_all.append(N / dl[:, None])
+        Xg, N = np.vstack(Xg_all), np.vstack(N_all)
+        if self.kind == "closest":
+            P, nu = self.geo.closest(Xg)
+            dist = np.linalg.norm(Xg - np.asarray(P)[:, :2], axis=1)
+            value = self.geo.signed_distance(self._centroids)
+        else:
+            g = self._ray.grad(Xg)
+            nu = g / np.linalg.norm(g, axis=1)[:, None]
+            dist = self._ray.distance(Xg)
+            value = self._ray.phi(self._centroids)
+        side = -np.sign(np.median(value)) or 1.0             # nu from D_h's side outward
+        cosang = np.clip(side * np.sum(N * np.asarray(nu)[:, :2], axis=1), -1, 1)
+        angmax = float(np.degrees(np.arccos(cosang)).max())
+        distmax = float(dist.max())
+        nfac = np.bincount(self.owner, minlength=self.mesh.ne)
+        bad_vertices = [int(v) for v, n in zip(self.vertices["vertex"], self.vertices["nfacet"]) if n != 2]
+        three = [int(K) for K in np.flatnonzero(nfac == 3)]
+        fail, warn = [], []
+        if folded:
+            fail.append(f"fold: a gap Jacobian <= 0 on {len(folded)} facets of Gamma_h (min J / max |J| = {jmin:.3g})")
+        if bad_vertices:
+            fail.append(f"vertex: {len(bad_vertices)} vertices of Gamma_h with a number of facets other than two")
+        if three:
+            fail.append(f"3facet: {len(three)} elements with all facets on Gamma_h")
+        if depth * kappa > WARN_DEPTH_KAPPA:
+            warn.append(f"depth*kappa: {depth * kappa:.3g} > {WARN_DEPTH_KAPPA}")
+        if distmax > WARN_DIST_H * h:
+            warn.append(f"distance: Gamma_F is {distmax / h:.3g} h from Gamma (> {WARN_DIST_H} h)")
+        if angmax > WARN_ANGLE:
+            warn.append(f"angle: the normals of Gamma_F and Gamma differ by {angmax:.3g} degrees (> {WARN_ANGLE})")
+        return GuardReport(
+            verdict="FAIL" if fail else ("WARN" if warn else "PASS"), fail=fail, warn=warn, jmin=float(jmin),
+            folded=folded, fold_frac=nneg / max(ntot, 1), bad_vertices=bad_vertices, three_facet_elements=three,
+            two_facet_elements=[int(K) for K in np.flatnonzero(nfac == 2)], gap_over_h=depth / h,
+            depth_kappa=depth * kappa, kappa=kappa, distance_over_h=distmax / h, angle=angmax,
+            facet_test_min=float(ftest_min), facet_test_failures=nftest, h=h, nfacet=len(self.facet_nr))
+
+
+class GuardReport:
+    """Result of ExtendedElements.check(): verdict ("PASS" | "WARN" | "FAIL"), fail
+    and warn (lists of reasons), jmin (smallest gap Jacobian over its facet's
+    largest |J|), folded (facet numbers with a Jacobian <= 0), fold_frac (fraction
+    of gap points), bad_vertices (vertex numbers), three_facet_elements,
+    two_facet_elements (reported, not failed), gap_over_h, depth_kappa, kappa,
+    distance_over_h, angle (degrees), facet_test_min and facet_test_failures
+    (n_F . (X - x) / |X - x| <= 0: reported only), h, nfacet."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    def __repr__(self):
+        reasons = self.fail + self.warn
+        return f"GuardReport({self.verdict}: " + ("; ".join(reasons) if reasons else
+                                                   f"no fold (min J / max |J| = {self.jmin:.3g}), topology "
+                                                   f"valid, no warning") + ")"
