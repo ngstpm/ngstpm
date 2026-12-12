@@ -37,7 +37,7 @@ from ngsolve import *
 from elasticity import spaces
 from elasticity_tpm import at, gamma_ds, path_ratio, prune as prune_domain
 from elasticity_tpm_neumann import extended_guarded, extended_rows
-from ngstpm import interior_ds, transfer_paths, unfitted_domain
+from ngstpm import boundary_facets, interior_ds, transfer_paths, unfitted_domain
 from poisson_tpm import background_mesh
 import stokes_stress as st
 from stokes_stress_tpm import eoc_line, mean_difference
@@ -92,16 +92,20 @@ HEADER = (f"  {'h':>7}" + "".join(f"  {c:>9}  eoc " for c in COLUMNS)
           + f"  {'mean(ph-p)':>10}      R   #D_h")
 
 
-def study(order, hs, mu=1.0, prune=False, record=None):
-    """EOC table; record: a study_io.Record that collects the levels."""
+def study(order, hs, mu=1.0, prune=False, record=None, neumann="extrapolated", allow_folds=False):
+    """EOC table; record: a study_io.Record that collects the levels; neumann, allow_folds:
+    as in solve ("extended": the trace errors off Gamma_h, see elasticity.errors)."""
     sigma, gamma, f = st.manufactured(st.U, st.P, mu)
-    print(f"traction on the hole, k = {order}, mu = {mu}" + (", pruned" if prune else ", not pruned"))
+    print(f"traction on the hole, k = {order}, mu = {mu}" + (", pruned" if prune else ", not pruned")
+          + (", extended" if neumann == "extended" else ""))
     print(HEADER)
     prev, rows = None, []
     for h in hs:
         mesh = background_mesh(h)
-        sol, p_h, D = solve(mesh, order, mu, f, st.U, at(sigma), PHI, prune=prune)
-        e = st.errors(mesh, sol, p_h, st.U, st.P, sigma, gamma, D)[:6]
+        sol, p_h, D = solve(mesh, order, mu, f, st.U, at(sigma), PHI, prune=prune, neumann=neumann,
+                            allow_folds=allow_folds)
+        facets = None if neumann == "extrapolated" else ~boundary_facets(mesh, D)[0]
+        e = st.errors(mesh, sol, p_h, st.U, st.P, sigma, gamma, D, facets)[:6]
         c = -mean_difference(mesh, st.P, p_h, D)
         R = path_ratio(mesh, PHI, D)
         print(eoc_line(h, e, prev) + f"  {c:10.2e}  {R:5.3f}  {D.NumSet():5d}")
@@ -118,13 +122,16 @@ if __name__ == "__main__":
     p = parser(__doc__, ["traction"])
     p.add_argument("--mu", type=float, default=1.0, help="viscosity (default 1)")
     p.add_argument("--prune", action="store_true", help="prune D_h (MATLAB rules)")
+    p.add_argument("--neumann", choices=("extrapolated", "extended"), default="extrapolated",
+                   help="closure of the traction condition (default extrapolated)")
+    p.add_argument("--allow-folds", action="store_true", help="extended: solve on folded gap regions")
     a = parse(p)
     if a.k is None:
         # one process per case, within 2 GB each (k = 1 at h = 0.025: about 2.2 GB)
         run_defaults(__file__, [["--k", k, "--h", 0.2, 0.1, 0.05] for k in (1, 2)])
     else:
         record = Record(COLUMNS)
-        study(a.k, a.h, mu=a.mu, prune=a.prune, record=record)
+        study(a.k, a.h, mu=a.mu, prune=a.prune, record=record, neumann=a.neumann, allow_folds=a.allow_folds)
         if a.out:
             save(a.out, record, dict(driver="stokes_stress_tpm_neumann", case=a.case, k=a.k, mu=a.mu,
-                                     tau=1.0, prune=a.prune))
+                                     tau=1.0, prune=a.prune, neumann=a.neumann))

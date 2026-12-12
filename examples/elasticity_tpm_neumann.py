@@ -32,7 +32,7 @@ from ngsolve import *
 from elasticity import HEADER, _bubble, compliance, eoc_line, errors, finish, forms, lame, manufactured, skew, \
     spaces, stress
 from elasticity_tpm import at, gamma_ds, path_ratio, prune as prune_domain
-from ngstpm import extended_elements, interior_ds, transfer_paths, unfitted_domain
+from ngstpm import boundary_facets, extended_elements, interior_ds, transfer_paths, unfitted_domain
 from poisson_tpm import background_mesh
 
 
@@ -157,19 +157,22 @@ def side_stress(w, sP, p):
 PHI =lambda X, Y: 0.6 - sqrt(X * X + Y * Y)                         # (-1.3, 1.3)^2 minus a disk
 
 
-def study(order, hs, nu=0.3, full=False, prune=False, record=None):
-    """EOC table; record: a study_io.Record that collects the levels."""
+def study(order, hs, nu=0.3, full=False, prune=False, record=None, neumann="extrapolated", allow_folds=False):
+    """EOC table; record: a study_io.Record that collects the levels; neumann, allow_folds:
+    as in solve ("extended": the trace errors off Gamma_h, see elasticity.errors)."""
     lam, mu = lame(1.0, nu)
     u = CF((sin(pi * x) * cos(pi * y), cos(pi * x) * sin(pi * y)))
     sigma, gamma, f = manufactured(u, lam, mu)
     print(f"traction on the hole, k = {order}, nu = {nu}" + (", whole sigma" if full else "")
-          + (", pruned" if prune else ", not pruned"))
+          + (", pruned" if prune else ", not pruned") + (", extended" if neumann == "extended" else ""))
     print(HEADER + "      R   #D_h  removed")
     prev, rows = None, []
     for h in hs:
         mesh = background_mesh(h)
-        sol, D = solve(mesh, order, lam, mu, f, u, at(sigma), PHI, full=full, prune=prune)
-        e = errors(mesh, sol, u, sigma, gamma, D)
+        sol, D = solve(mesh, order, lam, mu, f, u, at(sigma), PHI, full=full, prune=prune, neumann=neumann,
+                       allow_folds=allow_folds)
+        facets = None if neumann == "extrapolated" else ~boundary_facets(mesh, D)[0]
+        e = errors(mesh, sol, u, sigma, gamma, D, facets)
         R = path_ratio(mesh, PHI, D)
         removed = unfitted_domain(mesh, PHI)[0].NumSet() - D.NumSet()
         print(eoc_line(h, e, prev) + f"  {R:5.3f}  {D.NumSet():5d}  {removed:7d}")
@@ -188,6 +191,9 @@ if __name__ == "__main__":
     p.add_argument("--nu", type=float, default=0.3, help="Poisson ratio (default 0.3)")
     p.add_argument("--prune", action="store_true", help="prune D_h (MATLAB rules)")
     p.add_argument("--full", action="store_true", help="extrapolate the whole stress (default: P_k part)")
+    p.add_argument("--neumann", choices=("extrapolated", "extended"), default="extrapolated",
+                   help="closure of the traction condition (default extrapolated)")
+    p.add_argument("--allow-folds", action="store_true", help="extended: solve on folded gap regions")
     a = parse(p)
     if a.k is None:
         # one process per case, within 2 GB each (k = 2 at h = 0.025 needs about 4 GB: not a default)
@@ -195,7 +201,8 @@ if __name__ == "__main__":
                                 for k, hs in ((1, (0.2, 0.1, 0.05, 0.025)), (2, (0.2, 0.1, 0.05)))])
     else:
         record = Record(COLUMNS)
-        study(a.k, a.h, nu=a.nu, full=a.full, prune=a.prune, record=record)
+        study(a.k, a.h, nu=a.nu, full=a.full, prune=a.prune, record=record, neumann=a.neumann,
+              allow_folds=a.allow_folds)
         if a.out:
             save(a.out, record, dict(driver="elasticity_tpm_neumann", case=a.case, k=a.k, E=1.0,
-                                     nu=a.nu, tau=1.0, full=a.full, prune=a.prune))
+                                     nu=a.nu, tau=1.0, full=a.full, prune=a.prune, neumann=a.neumann))

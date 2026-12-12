@@ -48,7 +48,7 @@ from operator import add, mul
 import numpy as np
 from ngsolve import *
 
-from ngstpm import OwnElements, SideEval, restrict
+from ngstpm import OwnElements, SideEval, boundary_ds, restrict
 
 
 def skew(eta):
@@ -411,16 +411,20 @@ def manufactured(u, lam, mu):
     return sigma, gamma, f
 
 
-def errors(mesh, sol, u, sigma, gamma, D=None):
+def errors(mesh, sol, u, sigma, gamma, D=None, facets=None):
     """L2(D_h) errors of sigma, u, gamma; |u - uhat|_h, |P_M u - uhat|_h over the element
     boundaries of D_h (P_M: L2 projection on the faces); |u - u*|; |P_W u - u_h| and
-    |P_{k-1}(u - u_h)| (P_W, P_{k-1}: elementwise L2 projections on P_k^2, P_{k-1}^2)."""
+    |P_{k-1}(u - u_h)| (P_W, P_{k-1}: elementwise L2 projections on P_k^2, P_{k-1}^2).
+    facets: a facet BitArray; if given, the two trace norms are taken over these facets
+    of the element boundaries of D_h only (the extended closure: off Gamma_h, where uhat
+    has no unknown)."""
     sigma_h, u_h, gamma_h, uhat_h, ustar_h = sol
     dV = dx(definedonelements=D, bonus_intorder=4)
     dS = dx(element_boundary=True, definedonelements=D, bonus_intorder=4)
+    dT = dS if facets is None else boundary_ds(mesh, D, facets=facets, bonus_intorder=4)
     l2 = lambda a: sqrt(Integrate(InnerProduct(a, a) * dV, mesh))
     h = specialcf.mesh_size
-    hnorm = lambda a: sqrt(Integrate(h * InnerProduct(a, a) * dS, mesh))
+    hnorm = lambda a: sqrt(Integrate(h * InnerProduct(a, a) * dT, mesh))
     M = uhat_h.space                                    # P_M u: L2 projection on the faces
     p, q = M.TnT()
     mass, load = BilinearForm(p * q * dS).Assemble(), LinearForm(u * q * dS).Assemble()

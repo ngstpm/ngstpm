@@ -318,3 +318,39 @@ def test_7_a_folded_mesh_raises_unless_allowed(monkeypatch, capsys, problem):
     _, sol, _ = run(allow_folds=True)
     out = capsys.readouterr().out
     assert "FAIL: fold" in out and np.isfinite(sol[1].gfu.vec.FV().NumPy()).all()
+
+
+@pytest.mark.parametrize("problem", ["elasticity", "stokes"])
+def test_8_trace_errors_off_gamma_h(problem):
+    """Flower, h = 0.2, k = 2, the patch solution of test_1: with the facets off Gamma_h
+    (uhat_h has no unknown on Gamma_h), the trace errors of elasticity.errors
+    (|u - uhat_h|_h, |P_M u - uhat_h|_h; Stokes: |P_M u - uhat_h|_h of stokes_stress.errors)
+    are < 1e-11, as the other errors."""
+    from elasticity import errors
+    from ngstpm import boundary_facets
+    mesh, phi = background_mesh(0.2), level_set("flower", R)
+    if problem == "elasticity":
+        u = patch_elasticity(2)
+        sigma, gamma, f = manufactured(u, 1.0, 1.0)
+        sol, D = en.solve(mesh, 2, 1.0, 1.0, f + ZERO, u, at(sigma), phi, neumann="extended")
+        e = errors(mesh, sol, u, sigma, gamma, D, ~boundary_facets(mesh, D)[0])
+        trace = e[3:5]
+    else:
+        u, p = patch_stokes(2)
+        sigma, gamma, f = st.manufactured(u, p, 1.0)
+        sol, p_h, D = sn.solve(mesh, 2, 1.0, f + ZERO, u, at(sigma), phi, neumann="extended")
+        e = st.errors(mesh, sol, p_h, u, p, sigma, gamma, D, ~boundary_facets(mesh, D)[0])
+        trace = e[4:5]
+    print(f"{problem}: errors " + ", ".join(f"{v:.1e}" for v in e))
+    assert max(e) < 1e-11 and max(trace) < 1e-11
+
+
+@pytest.mark.parametrize("problem", ["elasticity", "stokes"])
+def test_9_study_runs_the_extended_closure(problem):
+    """study(k = 1, h = 0.2, neumann="extended") of the example runs: one row, finite
+    errors below 0.5."""
+    module = en if problem == "elasticity" else sn
+    rows_ = module.study(1, [0.2], neumann="extended")
+    e = rows_[0][0]
+    print(f"{problem}: " + ", ".join(f"{v:.2e}" for v in e))
+    assert len(rows_) == 1 and np.isfinite(e).all() and max(e) < 0.5
