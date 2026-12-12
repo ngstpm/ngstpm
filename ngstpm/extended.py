@@ -9,7 +9,9 @@ from v, shared by the gap regions of the two facets meeting there.
 Measures (each calls require_valid() when it is created):
   X.dgap   the gap regions G_F, on the points and signed weights of gap_quad;
   X.dx     D_h (ordinary dx, bonus_intorder: X.dx(bonus_intorder=b)) plus X.dgap;
-  X.dGamma the pieces Gamma_F, on the points and dl of gamma_quad; X.nu its normal.
+  X.dGamma the pieces Gamma_F, on the points and dl of gamma_quad; X.nu its normal;
+  X.dS     the sides, on the points of side_quad; X.nS their normal (a to b), and
+           X.a(w), X.b(w), X.avg(w), X.jump(w) for the two elements of a side.
 On X.dgap and X.dGamma the integration point is a point of the owning element K outside its
 reference triangle: trial functions, test functions and GridFunctions are K's
 polynomials evaluated there, x, y and any CF of them the physical gap point. This
@@ -26,10 +28,10 @@ method fail: check() reports them, require_valid() refuses them.
 
 import numpy as np
 from numpy.polynomial import legendre as L
-from ngsolve import VOL, BitArray, ElementId, dx
+from ngsolve import CF, VOL, BitArray, CoefficientFunction, ElementId, dx
 
 from . import measure
-from ._ngstpm import CloudDifferentialSymbol, CloudIntegral, CloudVector, PointCloud, _AddCloudIntegral
+from ._ngstpm import CloudDifferentialSymbol, CloudIntegral, CloudSide, CloudVector, PointCloud, _AddCloudIntegral
 from .paths import _Ray
 
 KINDS = ("closest", "quasi-normal")
@@ -45,6 +47,10 @@ def _lobatto01(m):
     """The m + 1 Gauss-Lobatto nodes on [0, 1], end points included (exactly 0 and 1)."""
     t = np.concatenate([[-1.0], np.sort(L.Legendre.basis(m).deriv().roots().real), [1.0]])
     return (t + 1) / 2
+
+
+def _cf(w):
+    return w if isinstance(w, CoefficientFunction) else CF(w)
 
 
 def _cross(a, b):
@@ -125,7 +131,7 @@ class ExtendedElements:
         self._centroids = cen
         self._build_maps()
         self._build_vertices_and_sides()
-        self._report = self._gap = self._gamma = None
+        self._report = self._gap = self._gamma = self._side = None
 
     # ---------------------------------------------------------------- paths ----
     def _ends(self, P):
@@ -315,6 +321,58 @@ class ExtendedElements:
                                      np.concatenate([dl for _, _, dl in q]),
                                      vectors=np.vstack([N / dl[:, None] for _, N, dl in q]))
         return self._gamma
+
+    @property
+    def dS(self):
+        """The sides: cf * X.dS is sum_S sum_j w_j cf(P_j) with the points and
+        weights (with the length) of side_quad. Each side has two elements a, b
+        (X.sides["a"], ["b"]); in a BilinearForm its special element carries the
+        dofs of both. Every trial/test function and GridFunction in cf must be
+        wrapped in X.a, X.b (or X.avg, X.jump): bare ones raise. x, y are the
+        point of the side; X.nS is its normal from a to b. Raises if check() is
+        FAIL, unless allow_folds=True."""
+        self.require_valid()
+        return CloudDifferentialSymbol(self._side_cloud())
+
+    @property
+    def nS(self):
+        """Vector CF: the unit normal of the side, from element a to element b.
+        Valid only under X.dS; evaluating it anywhere else raises."""
+        return CloudVector(self._side_cloud(), "X.nS")
+
+    def a(self, w):
+        """w on element a of the side (X.dS only). w: a trial or test function
+        (also grad(u), div(q), a component of a compound space: differentiate
+        before wrapping), evaluated as the polynomial of a at the point; or a CF
+        without trial/test functions (GridFunctions, coordinates, data),
+        evaluated at the point mapped on a. An expression containing trial/test
+        functions raises: wrap each of them."""
+        return CloudSide(_cf(w), 0, self._side_cloud())
+
+    def b(self, w):
+        """w on element b of the side (X.dS only); as X.a."""
+        return CloudSide(_cf(w), 1, self._side_cloud())
+
+    def avg(self, w):
+        """(X.a(w) + X.b(w)) / 2 (X.dS only)."""
+        return (self.a(w) + self.b(w)) / 2
+
+    def jump(self, w):
+        """X.a(w) - X.b(w) (X.dS only)."""
+        return self.a(w) - self.b(w)
+
+    def _side_cloud(self):
+        """The PointCloud of X.dS: one cell per side (elements a, b, the points and
+        weights of side_quad(j), its normal from a to b as vectors), built once."""
+        if self._side is None:
+            q = [self.side_quad(j) for j in range(len(self.sides))]
+            offsets = np.cumsum([0] + [len(w) for _, w, _, _ in q])
+            stack = lambda arrs: np.vstack(arrs) if arrs else np.zeros((0, 2))
+            self._side = PointCloud(self.mesh, "X.dS", self.sides["a"], offsets, stack([P for P, _, _, _ in q]),
+                                    np.concatenate([w for _, w, _, _ in q] + [np.zeros(0)]),
+                                    vectors=stack([np.tile(nS, (len(w), 1)) for _, w, nS, _ in q]),
+                                    elements2=self.sides["b"])
+        return self._side
 
     def _gap_cloud(self):
         """The PointCloud of X.dgap: one cell per facet of Gamma_h (element owner[i],

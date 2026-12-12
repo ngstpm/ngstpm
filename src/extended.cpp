@@ -20,9 +20,16 @@ using namespace ngstpm;
 //  - LinearForm: CloudLFI (element K gets its cells). Integrate: the override.
 //  - X.dx (volume set): plus the ordinary dx on the elements `volume` (D_h),
 //    with bonus_intorder; in a BilinearForm the Python hook adds that part.
-//  - Per-point vectors (X.nu on X.dGamma): CloudVectorCF reads them through a
-//    thread-local binding (cloud, cell) set while a cell is evaluated, and the
-//    point number i of the rule (ip.Nr()); without that binding it raises.
+//  - Per-point vectors (X.nu on X.dGamma, X.nS on X.dS): CloudVectorCF reads
+//    them through a thread-local binding (cloud, cell) set while a cell is
+//    evaluated, and the point number i of the rule (ip.Nr()); without that
+//    binding it raises.
+//  - Two-element cells (X.dS): cell c has elements a = el[c], b = el2[c]; the
+//    special element carries the dofs of both. X.a(w), X.b(w): a trial/test
+//    function becomes a proxy with a SideDiffOp (its base operator on element
+//    a / b at the point); any other CF w (GridFunctions, coordinates) a
+//    SideValueCF (w at the point mapped on a / b, through the binding). A bare
+//    trial/test function or GridFunction under X.dS raises.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -32,22 +39,26 @@ class PointCloud
 public:
   shared_ptr<MeshAccess> ma;
   string name;                          // the measure, for messages
-  Array<int> el;                        // cell -> element
+  Array<int> el;                        // cell -> element (element a of a side)
+  Array<int> el2;                       // two: cell -> element b
+  bool two = false;                     // two elements per cell (X.dS)
   Array<size_t> first;                  // cell c: points first[c] .. first[c+1]-1
   Array<Vec<2>> pts;                    // physical points
   Array<double> w;                      // signed weights
-  Array<Vec<2>> vec;                    // per-point vectors (X.nu), empty: none
-  std::map<int, Array<size_t>> cells;   // element -> its cells
+  Array<Vec<2>> vec;                    // per-point vectors (X.nu, X.nS), empty: none
+  std::map<int, Array<size_t>> cells;   // element -> its cells (as a or b)
 
   size_t NCells () const { return el.Size(); }
   size_t NPoints (size_t c) const { return first[c+1] - first[c]; }
   double Weight (size_t c, size_t i) const { return w[first[c] + i]; }
+  int NEl () const { return two ? 2 : 1; }
+  int El (size_t c, int which) const { return which ? el2[c] : el[c]; }
 
-  // the points of cell c as integration points of its element, outside its reference element;
-  // point i has ip.Nr() = i
-  const BaseMappedIntegrationRule & Rule (size_t c, LocalHeap & lh) const
+  // the points of cell c as integration points of its element `which` (0: a, 1: b), outside its
+  // reference element; point i has ip.Nr() = i
+  const BaseMappedIntegrationRule & Rule (size_t c, LocalHeap & lh, int which = 0) const
   {
-    const ElementTransformation & trafo = ma->GetTrafo (ElementId(VOL, el[c]), lh);
+    const ElementTransformation & trafo = ma->GetTrafo (ElementId(VOL, El(c, which)), lh);
     IntegrationPoint ipc(1.0/3, 1.0/3, 0, 0);
     MappedIntegrationPoint<2,2> centre(ipc, trafo);
     IntegrationRule & ir = *new (lh) IntegrationRule (NPoints(c), lh);
@@ -56,8 +67,9 @@ public:
   }
 };
 
-// The cell being evaluated, per thread (assembly of a cell, a linear form element, Integrate).
-struct CloudBinding { const PointCloud * pc; size_t c; };
+// The cell being evaluated, per thread (assembly of a cell, a linear form element, Integrate),
+// with its rules on a and b.
+struct CloudBinding { const PointCloud * pc; size_t c; const BaseMappedIntegrationRule * mir[2]; };
 thread_local const CloudBinding * cloud_binding = nullptr;
 
 class CloudGuard
@@ -65,13 +77,15 @@ class CloudGuard
   CloudBinding b;
   const CloudBinding * prev;
 public:
-  CloudGuard (const PointCloud & pc, size_t c) : b{&pc, c}, prev(cloud_binding) { cloud_binding = &b; }
+  CloudGuard (const PointCloud & pc, size_t c, const BaseMappedIntegrationRule * a,
+              const BaseMappedIntegrationRule * bb = nullptr)
+    : b{&pc, c, {a, bb}}, prev(cloud_binding) { cloud_binding = &b; }
   ~CloudGuard () { cloud_binding = prev; }
   CloudGuard (const CloudGuard &) = delete;
   CloudGuard & operator= (const CloudGuard &) = delete;
 };
 
-// the number in the cloud of the point mip of the bound cell of pc; raises if pc is not bound
+// the number i in its cell of the point mip of the bound cell of pc; raises if pc is not bound
 size_t BoundPoint (const PointCloud & pc, const string & what, const BaseMappedIntegrationPoint & mip)
 {
   auto b = cloud_binding;
@@ -79,10 +93,10 @@ size_t BoundPoint (const PointCloud & pc, const string & what, const BaseMappedI
   int i = mip.IP().Nr();
   if (i < 0 || size_t(i) >= pc.NPoints (b->c))
     throw Exception (what + ": a point that is not a point of the bound cell of " + pc.name);
-  return pc.first[b->c] + i;
+  return i;
 }
 
-// X.nu: the per-point vector of the cloud, valid only while one of its cells is bound
+// X.nu, X.nS: the per-point vector of the cloud, valid only while one of its cells is bound
 class CloudVectorCF : public CoefficientFunction
 {
   shared_ptr<PointCloud> pc;
@@ -98,32 +112,104 @@ public:
   { throw Exception (name + ": a vector"); }
   void Evaluate (const BaseMappedIntegrationPoint & mip, FlatVector<> result) const override
   {
-    auto & v = pc->vec[BoundPoint (*pc, name, mip)];
+    size_t i = BoundPoint (*pc, name, mip);
+    auto & v = pc->vec[pc->first[cloud_binding->c] + i];
     result(0) = v(0); result(1) = v(1);
   }
 };
 
-// the trial and test functions of cf; cf scalar; specialcf.normal has no meaning on a cloud
-void Proxies (const string & name, CoefficientFunction & cf, Array<ProxyFunction*> & trial,
+const char * SideName (int which) { return which ? "X.b" : "X.a"; }
+
+// X.a(u), X.b(u) of a trial/test function u: u's operator on element a / b of the side. Only the
+// assembler of a two-element cloud evaluates it (with that element's finite element and point).
+class SideDiffOp : public DifferentialOperator
+{
+  shared_ptr<DifferentialOperator> base;
+public:
+  shared_ptr<PointCloud> pc;
+  int which;                                             // 0: a, 1: b
+  SideDiffOp (shared_ptr<DifferentialOperator> abase, shared_ptr<PointCloud> apc, int awhich)
+    : DifferentialOperator(abase->Dim(), abase->BlockDim(), abase->VB(), abase->DiffOrder()),
+      base(abase), pc(apc), which(awhich)
+  { SetDimensions (abase->Dimensions()); }
+  string Name () const override { return string(SideName(which)) + "(" + base->Name() + ")"; }
+  bool SupportsVB (VorB vb) const override { return base->SupportsVB(vb); }
+  IntRange UsedDofs (const FiniteElement & fel) const override { return base->UsedDofs(fel); }
+  void CalcMatrix (const FiniteElement & fel, const BaseMappedIntegrationPoint & mip,
+                   BareSliceMatrix<double,ColMajor> mat, LocalHeap & lh) const override
+  {
+    BoundPoint (*pc, string(SideName(which)) + "(...)", mip);
+    base->CalcMatrix (fel, mip, mat, lh);
+  }
+  void CalcMatrix (const FiniteElement & fel, const SIMD_BaseMappedIntegrationRule & mir,
+                   BareSliceMatrix<SIMD<double>> mat) const override
+  { throw Exception (string(SideName(which)) + "(...) is defined only under " + pc->name); }
+};
+
+// X.a(w), X.b(w) of a CF without trial/test functions: w at the point mapped on element a / b.
+// Opaque to tree traversal (InputCoefficientFunctions is empty).
+class SideValueCF : public CoefficientFunction
+{
+  shared_ptr<CoefficientFunction> cf;
+  shared_ptr<PointCloud> pc;
+  int which;
+public:
+  SideValueCF (shared_ptr<CoefficientFunction> acf, shared_ptr<PointCloud> apc, int awhich)
+    : CoefficientFunction(acf->Dimension()), cf(acf), pc(apc), which(awhich)
+  { SetDimensions (acf->Dimensions()); }
+  using CoefficientFunction::Evaluate;
+  double Evaluate (const BaseMappedIntegrationPoint & mip) const override
+  {
+    double val;
+    Evaluate (mip, FlatVector<> (1, &val));
+    return val;
+  }
+  void Evaluate (const BaseMappedIntegrationPoint & mip, FlatVector<> result) const override
+  {
+    size_t i = BoundPoint (*pc, string(SideName(which)) + "(...)", mip);
+    const BaseMappedIntegrationPoint & on = (*cloud_binding->mir[which])[i];
+    auto ud = on.GetTransformation().PushUserData();    // w sees a plain point, no integrator caches
+    cf->Evaluate (on, result);
+  }
+};
+
+int Which (const ProxyFunction & p)
+{
+  auto sd = dynamic_cast<const SideDiffOp*> (p.Evaluator().get());
+  return sd ? sd->which : 0;
+}
+
+// the trial and test functions of cf; cf scalar; specialcf.normal has no meaning on a cloud. On a
+// two-element cloud every trial/test function and GridFunction must be wrapped in X.a / X.b.
+void Proxies (const PointCloud & pc, CoefficientFunction & cf, Array<ProxyFunction*> & trial,
               Array<ProxyFunction*> & test)
 {
+  const string & name = pc.name;
   if (cf.Dimension() != 1) throw Exception (name + ": scalar integrand expected");
   cf.TraverseTree ([&] (CoefficientFunction & node)
   {
     if (node.GetDescription() == "normal vector")
       throw Exception (name + ": specialcf.normal is not defined at the points of this measure");
+    if (pc.two && dynamic_cast<GridFunctionCoefficientFunction*> (&node))
+      throw Exception (name + ": a GridFunction under this measure must be wrapped in X.a(...) or X.b(...)");
     auto p = dynamic_cast<ProxyFunction*> (&node);
     if (!p) return;
     if (dynamic_cast<const ExtrapolateDiffOp*> (p->Evaluator().get()))
       throw Exception (name + ": no .Extrapolate() under this measure; functions are extrapolated "
                        "to its points automatically");
+    auto sd = dynamic_cast<const SideDiffOp*> (p->Evaluator().get());
+    if (pc.two && !sd)
+      throw Exception (name + ": bare trial/test function '" + p->Evaluator()->Name() + "'; wrap it in "
+                       "X.a(...), X.b(...) (or X.avg, X.jump) to choose the element of the side");
+    if (sd && sd->pc.get() != &pc)
+      throw Exception (sd->Name() + " is defined only under " + sd->pc->name);
     auto & list = p->IsTestFunction() ? test : trial;
     if (!list.Contains(p)) list.Append (p);
   });
 }
 
 // Assembly of cf on the cells: rows the test functions, columns the trial functions,
-// both of the form's space fes on the cell's element.
+// both of the form's space fes on the cell's element(s) (X.a/X.b: element a/b of a side).
 class CloudAssembler
 {
 public:
@@ -137,61 +223,88 @@ public:
                   bool acondense)
     : pc(apc), cf(acf), fes(afes), condense(acondense)
   {
-    Proxies (pc->name, *cf, trial, test);
+    Proxies (*pc, *cf, trial, test);
     if (fes->GetMeshAccess() != pc->ma) throw Exception (pc->name + ": the form's space is not on the mesh of the measure");
     for (auto p : trial) if (p->GetFESpace() != fes) throw Exception (pc->name + ": trial function of another space than the form's");
     for (auto p : test) if (p->GetFESpace() != fes) throw Exception (pc->name + ": test function of another space than the form's");
   }
 
-  // condense=True: the element-local or hidden dofs of the cell's element become NO_DOF_NR
-  void Dofs (size_t c, Array<DofId> & dn) const
+  // the dofs of the cell's element(s), a regular dof of a and b once; pos[w][j]: the position of
+  // dof j of element w. condense=True: element-local or hidden dofs become NO_DOF_NR
+  void Dofs (size_t c, Array<DofId> & dn, Array<int> (&pos)[2]) const
   {
-    fes->GetDofNrs (ElementId(VOL, pc->el[c]), dn);
+    Array<DofId> d;
+    dn.SetSize0();
+    for (int w = 0; w < pc->NEl(); w++)
+      {
+        fes->GetDofNrs (ElementId(VOL, pc->El(c, w)), d);
+        pos[w].SetSize (d.Size());
+        for (size_t j = 0; j < d.Size(); j++)
+          {
+            int at = (w && IsRegularDof(d[j])) ? dn.Pos (d[j]) : -1;
+            if (at < 0) { at = dn.Size(); dn.Append (d[j]); }
+            pos[w][j] = at;
+          }
+      }
     if (condense)
-      for (auto & d : dn)
-        if (IsRegularDof(d) && (fes->GetDofCouplingType(d) & CONDENSABLE_DOF)) d = NO_DOF_NR;
+      for (auto & x : dn)
+        if (IsRegularDof(x) && (fes->GetDofCouplingType(x) & CONDENSABLE_DOF)) x = NO_DOF_NR;
   }
 
-  // emit(dofs, elmat, ei, lh): rows and columns the dofs of the cell's element
+  void Dofs (size_t c, Array<DofId> & dn) const
+  {
+    Array<int> pos[2];
+    Dofs (c, dn, pos);
+  }
+
+  // emit(dofs, elmat, ei, lh): rows and columns the dofs of the cell's element(s)
   template <typename EMIT>
   void Assemble (size_t c, LocalHeap & lh, EMIT && emit) const
   {
     HeapReset hr(lh);
-    ElementId ei(VOL, pc->el[c]);
-    const FiniteElement & fel = fes->GetFE (ei, lh);
-    Array<DofId> dn;
-    fes->GetDofNrs (ei, dn);
+    int nw = pc->NEl();
+    const FiniteElement * fel[2] = { nullptr, nullptr };
+    Array<DofId> d;
+    for (int w = 0; w < nw; w++) fel[w] = &fes->GetFE (ElementId(VOL, pc->El(c, w)), lh);
     if (condense)                         // the dofs the integrand uses must be global
       for (auto plist : { &trial, &test })
         for (auto p : *plist)
-          for (auto j : p->Evaluator()->UsedDofs (fel))
-            if (IsRegularDof(dn[j]) && (fes->GetDofCouplingType(dn[j]) & CONDENSABLE_DOF))
-              throw Exception (pc->name + " with condense=True: '" + p->Evaluator()->Name() + "' has element-local or hidden "
-                               "dofs on element " + ToString(ei.Nr()) + "; the dofs of the extended elements "
-                               "must be global (X.setup(fes) before creating the form)");
-    Dofs (c, dn);
-    const BaseMappedIntegrationRule & mir = pc->Rule (c, lh);
-    CloudGuard guard (*pc, c);
-    size_t np = mir.Size(), nd = fel.GetNDof();
-    FlatMatrix<double> M(nd, nd, lh);
+          {
+            int w = Which (*p);
+            fes->GetDofNrs (ElementId(VOL, pc->El(c, w)), d);
+            for (auto j : p->Evaluator()->UsedDofs (*fel[w]))
+              if (IsRegularDof(d[j]) && (fes->GetDofCouplingType(d[j]) & CONDENSABLE_DOF))
+                throw Exception (pc->name + " with condense=True: '" + p->Evaluator()->Name() + "' has element-local or "
+                                 "hidden dofs on element " + ToString(pc->El(c, w)) + "; the dofs of the extended "
+                                 "elements must be global (X.setup(fes) before creating the form)");
+          }
+    Array<DofId> dn;
+    Array<int> pos[2];
+    Dofs (c, dn, pos);
+    const BaseMappedIntegrationRule * mir[2] = { &pc->Rule (c, lh, 0), nw > 1 ? &pc->Rule (c, lh, 1) : nullptr };
+    CloudGuard guard (*pc, c, mir[0], mir[1]);
+    size_t np = mir[0]->Size(), n = dn.Size();
+    FlatMatrix<double> M(n, n, lh);
     M = 0.0;
-    auto & trafo = const_cast<ElementTransformation&> (mir.GetTransformation());
+    auto & trafo = const_cast<ElementTransformation&> (mir[0]->GetTransformation());
     ProxyUserData ud;
     trafo.userdata = &ud;
-    ud.fel = &fel;
+    ud.fel = fel[0];
     ud.lh = &lh;
     for (auto p : trial)
       for (auto t : test)
         {
           HeapReset hr2(lh);
-          size_t dp = p->Dimension(), dt = t->Dimension();
-          FlatMatrix<double> val(np, 1, lh), coef(np, dt * dp, lh);
+          int wp = Which (*p), wt = Which (*t);
+          size_t dp = p->Dimension(), dt = t->Dimension(), ndp = fel[wp]->GetNDof(), ndt = fel[wt]->GetNDof();
+          FlatMatrix<double> val(np, 1, lh), coef(np, dt * dp, lh), Mpt(ndt, ndp, lh);
+          Mpt = 0.0;
           for (size_t l = 0; l < dt; l++)
             for (size_t k = 0; k < dp; k++)
               {
                 ud.trialfunction = p; ud.trial_comp = k;
                 ud.testfunction = t; ud.test_comp = l;
-                cf->Evaluate (mir, val);
+                cf->Evaluate (*mir[0], val);
                 coef.Col(l * dp + k) = val.Col(0);
               }
           for (size_t i = 0; i < np; i++)
@@ -201,15 +314,17 @@ public:
               FlatMatrix<double> dmat(dt, dp, lh);
               for (size_t l = 0; l < dt; l++)
                 for (size_t k = 0; k < dp; k++) dmat(l, k) = coef(i, l * dp + k);
-              FlatMatrix<double,ColMajor> bt(dt, nd, lh), bp(dp, nd, lh);
+              FlatMatrix<double,ColMajor> bt(dt, ndt, lh), bp(dp, ndp, lh);
               bt = 0.0; bp = 0.0;
-              t->Evaluator()->CalcMatrix (fel, mir[i], bt, lh);
-              p->Evaluator()->CalcMatrix (fel, mir[i], bp, lh);
-              M += pc->Weight (c, i) * Trans(bt) * (dmat * bp);
+              t->Evaluator()->CalcMatrix (*fel[wt], (*mir[wt])[i], bt, lh);
+              p->Evaluator()->CalcMatrix (*fel[wp], (*mir[wp])[i], bp, lh);
+              Mpt += pc->Weight (c, i) * Trans(bt) * (dmat * bp);
             }
+          for (size_t r = 0; r < ndt; r++)
+            for (size_t s = 0; s < ndp; s++) M(pos[wt][r], pos[wp][s]) += Mpt(r, s);
         }
     trafo.userdata = nullptr;
-    emit (FlatArray<DofId>(dn), M, ei, lh);
+    emit (FlatArray<DofId>(dn), M, ElementId(VOL, pc->el[c]), lh);
   }
 };
 
@@ -234,7 +349,8 @@ public:
   }
 };
 
-// Linear forms: element K gets the cells of K; plus, for X.dx, the ordinary integrator on volume.
+// Linear forms: element K gets the cells of K (on a side: the test functions of its role, a or b);
+// plus, for X.dx, the ordinary integrator on volume.
 class CloudLFI : public LinearFormIntegrator
 {
   shared_ptr<PointCloud> pc;
@@ -249,7 +365,7 @@ public:
     : pc(apc), cf(acf), volume(avolume), vol(avol)
   {
     Array<ProxyFunction*> trial;
-    Proxies (pc->name, *cf, trial, test);
+    Proxies (*pc, *cf, trial, test);
     if (trial.Size()) throw Exception (pc->name + " in a LinearForm: trial function in the integrand");
     if (test.Size() == 0) throw Exception (pc->name + " in a LinearForm: no test function in the integrand");
     for (auto t : test)
@@ -272,30 +388,32 @@ public:
     for (size_t c : it->second)
       {
         HeapReset hr(lh);
-        const BaseMappedIntegrationRule & mir = pc->Rule (c, lh);
-        CloudGuard guard (*pc, c);
-        size_t np = mir.Size();
-        auto & trafo = const_cast<ElementTransformation&> (mir.GetTransformation());
+        int w = pc->El(c, 0) == K ? 0 : 1;              // K's role in the cell
+        const BaseMappedIntegrationRule * mir[2] = { &pc->Rule (c, lh, 0), pc->two ? &pc->Rule (c, lh, 1) : nullptr };
+        CloudGuard guard (*pc, c, mir[0], mir[1]);
+        size_t np = mir[w]->Size();
+        auto & trafo = const_cast<ElementTransformation&> (mir[w]->GetTransformation());
         ProxyUserData ud;
         ud.fel = &fel;
         ud.lh = &lh;
         trafo.userdata = &ud;
         for (ProxyFunction * t : test)
           {
+            if (Which (*t) != w) continue;
             HeapReset hr2(lh);
             size_t dt = t->Dimension();
             FlatMatrix<double> val(np, 1, lh), coef(np, dt, lh);
             for (size_t l = 0; l < dt; l++)
               {
                 ud.testfunction = t; ud.test_comp = l;
-                cf->Evaluate (mir, val);
+                cf->Evaluate (*mir[w], val);
                 coef.Col(l) = val.Col(0);
               }
             FlatMatrix<double,ColMajor> bt(dt, elvec.Size(), lh);
             for (size_t i = 0; i < np; i++)
               {
                 bt = 0.0;
-                t->Evaluator()->CalcMatrix (fel, mir[i], bt, lh);
+                t->Evaluator()->CalcMatrix (fel, (*mir[w])[i], bt, lh);
                 elvec += pc->Weight (c, i) * (Trans(bt) * coef.Row(i));
               }
           }
@@ -307,17 +425,17 @@ public:
 double IntegrateCloud (const PointCloud & pc, CoefficientFunction & cf, LocalHeap & lh)
 {
   Array<ProxyFunction*> trial, test;
-  Proxies (pc.name, cf, trial, test);
+  Proxies (pc, cf, trial, test);
   if (trial.Size() || test.Size()) throw Exception ("Integrate(cf * " + pc.name + "): trial or test function in cf");
   double sum = 0;
   for (size_t c = 0; c < pc.NCells(); c++)
     {
       HeapReset hr(lh);
-      const BaseMappedIntegrationRule & mir = pc.Rule (c, lh);
-      CloudGuard guard (pc, c);
-      FlatMatrix<double> val(mir.Size(), 1, lh);
-      cf.Evaluate (mir, val);
-      for (size_t i = 0; i < mir.Size(); i++) sum += pc.Weight (c, i) * val(i, 0);
+      const BaseMappedIntegrationRule * mir[2] = { &pc.Rule (c, lh, 0), pc.two ? &pc.Rule (c, lh, 1) : nullptr };
+      CloudGuard guard (pc, c, mir[0], mir[1]);
+      FlatMatrix<double> val(mir[0]->Size(), 1, lh);
+      cf.Evaluate (*mir[0], val);
+      for (size_t i = 0; i < mir[0]->Size(); i++) sum += pc.Weight (c, i) * val(i, 0);
     }
   return sum;
 }
@@ -384,9 +502,11 @@ void ExportExtended (py::module & m)
   py::class_<PointCloud, shared_ptr<PointCloud>> (m, "PointCloud",
       "Quadrature points of a measure of the extended elements, in cells: cell c has element\n"
       "elements[c] and the points offsets[c] .. offsets[c+1]-1 (physical, in general outside\n"
-      "the element; points (n, 2), signed weights (n,)). 2D.")
+      "the element; points (n, 2), signed weights (n,)). 2D. elements2: a second element per cell\n"
+      "(sides: a = elements[c], b = elements2[c]); vectors (n, 2): one vector per point (X.nu, X.nS).")
     .def (py::init ([] (shared_ptr<MeshAccess> ma, string name, IntArray elements, IntArray offsets,
-                        DoubleArray points, DoubleArray weights, std::optional<DoubleArray> vectors)
+                        DoubleArray points, DoubleArray weights, std::optional<DoubleArray> vectors,
+                        std::optional<IntArray> elements2)
                     {
                       if (ma->GetDimension() != 2) throw Exception ("PointCloud: 2D only");
                       size_t nc = elements.size(), n = weights.size();
@@ -395,8 +515,10 @@ void ExportExtended (py::module & m)
                         throw Exception ("PointCloud: offsets (ncell + 1, from 0 to n), points (n, 2), weights (n,)");
                       if (vectors && (vectors->ndim() != 2 || size_t(vectors->shape(0)) != n || vectors->shape(1) != 2))
                         throw Exception ("PointCloud: vectors (n, 2)");
+                      if (elements2 && size_t(elements2->size()) != nc)
+                        throw Exception ("PointCloud: elements2 (ncell,)");
                       auto pc = new PointCloud;
-                      pc->ma = ma; pc->name = name;
+                      pc->ma = ma; pc->name = name; pc->two = bool(elements2);
                       for (size_t c = 0; c < nc; c++)
                         {
                           int e = elements.at(c);
@@ -405,6 +527,12 @@ void ExportExtended (py::module & m)
                           pc->el.Append (e);
                           pc->first.Append (offsets.at(c));
                           pc->cells[e].Append (c);
+                          if (!elements2) continue;
+                          int e2 = elements2->at(c);
+                          if (e2 < 0 || size_t(e2) >= ma->GetNE(VOL) || e2 == e)
+                            throw Exception ("PointCloud: bad second element number");
+                          pc->el2.Append (e2);
+                          pc->cells[e2].Append (c);
                         }
                       pc->first.Append (n);
                       for (size_t i = 0; i < n; i++)
@@ -416,13 +544,37 @@ void ExportExtended (py::module & m)
                       return pc;
                     }),
           py::arg("mesh"), py::arg("name"), py::arg("elements"), py::arg("offsets"), py::arg("points"),
-          py::arg("weights"), py::arg("vectors") = py::none())
+          py::arg("weights"), py::arg("vectors") = py::none(), py::arg("elements2") = py::none())
     .def_property_readonly ("name", [] (PointCloud & self) { return self.name; })
     .def_property_readonly ("ncell", [] (PointCloud & self) { return self.NCells(); });
 
   m.def ("CloudVector", [] (shared_ptr<PointCloud> pc, string name) -> shared_ptr<CoefficientFunction>
          { return make_shared<CloudVectorCF> (pc, name); }, py::arg("cloud"), py::arg("name"),
          "The vectors of the cloud's points (X.nu) as a vector CF; valid only under the cloud's measure.");
+
+  m.def ("CloudSide", [] (shared_ptr<CoefficientFunction> cf, int which, shared_ptr<PointCloud> pc)
+         -> shared_ptr<CoefficientFunction>
+  {
+    string what = SideName (which);
+    if (!pc->two) throw Exception (what + ": the cloud " + pc->name + " has one element per cell");
+    if (auto proxy = dynamic_pointer_cast<ProxyFunction> (cf))
+      {
+        if (dynamic_cast<const SideDiffOp*> (proxy->Evaluator().get()) || dynamic_cast<const ExtrapolateDiffOp*> (proxy->Evaluator().get()))
+          throw Exception (what + ": the trial/test function is already wrapped (X.a, X.b or Extrapolate)");
+        return make_shared<ProxyFunction> (proxy->GetFESpace(), proxy->IsTestFunction(), proxy->IsComplex(),
+                                           make_shared<SideDiffOp> (proxy->Evaluator(), pc, which),
+                                           nullptr, nullptr, nullptr, nullptr, nullptr);
+      }
+    bool proxies = false;
+    cf->TraverseTree ([&] (CoefficientFunction & node) { proxies = proxies || dynamic_cast<ProxyFunction*> (&node); });
+    if (proxies)
+      throw Exception (what + ": wrap each trial/test function on its own (" + what + "(u) * "
+                       + what + "(v), " + what + "(grad(u))), not an expression containing them");
+    return make_shared<SideValueCF> (cf, pc, which);
+  }, py::arg("cf"), py::arg("which"), py::arg("cloud"),
+  "X.a(cf) (which = 0) or X.b(cf) (which = 1) on a two-element cloud: a trial/test function (also\n"
+  "grad(u), a component of a compound space) on element a / b; a CF without trial/test functions\n"
+  "(GridFunctions, coordinates) evaluated at the point mapped on element a / b.");
 
   py::class_<CloudDifferentialSymbol, DifferentialSymbol> (m, "CloudDifferentialSymbol",
       "Integration over a PointCloud (X.dgap); with volume (a BitArray), plus the ordinary dx on\n"
