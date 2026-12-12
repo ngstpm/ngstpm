@@ -34,28 +34,6 @@ namespace ngstpm
     return own;
   }
 
-  // reference coordinates of the point p in the element of mip (outside it too), by Newton
-  // from mip; keeps the facet number of mip (facet spaces). Affine elements: one step.
-  template <int D>
-  static IntegrationPoint MoveTo (const BaseMappedIntegrationPoint & bmip, const Vec<D> & p)
-  {
-    const ElementTransformation & trafo = bmip.GetTransformation();
-    IntegrationPoint ip(bmip.IP());
-    MappedIntegrationPoint<D,D> mip(ip, trafo);
-    Vec<D> d = p - mip.GetPoint();
-    Vec<D> dxi = mip.GetJacobianInverse() * d;
-    for (int i = 0; i < D; i++) ip(i) += dxi(i);
-    for (int it = 0; it < 20; it++)
-      {
-        MappedIntegrationPoint<D,D> mip2(ip, trafo);
-        Vec<D> res = p - mip2.GetPoint();
-        if (L2Norm(res) < 1e-13 * (1 + L2Norm(d))) break;
-        dxi = mip2.GetJacobianInverse() * res;
-        for (int i = 0; i < D; i++) ip(i) += dxi(i);
-      }
-    return ip;
-  }
-
   // -------------------------------------------------------------------------
 
   ExtrapolateDiffOp::ExtrapolateDiffOp (shared_ptr<DifferentialOperator> abase, const ProxyFunction & proxy,

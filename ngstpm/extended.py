@@ -6,6 +6,18 @@ point of F and X_F the end of the transfer path from it. Gamma_F = X_F([0, 1])
 is the image of F on Gamma, and the side S at a vertex v of Gamma_h is the path
 from v, shared by the gap regions of the two facets meeting there.
 
+Measures (each calls require_valid() when it is created):
+  X.dgap   the gap regions G_F, on the points and signed weights of gap_quad;
+  X.dx     D_h (ordinary dx, bonus_intorder: X.dx(bonus_intorder=b)) plus X.dgap.
+On X.dgap the integration point is a point of the owning element K outside its
+reference triangle: trial functions, test functions and GridFunctions are K's
+polynomials evaluated there, x, y and any CF of them the physical gap point. This
+is the one place where test functions are extrapolated (Extrapolate, PathIntegral,
+RegionIntegral keep "test functions are never extrapolated"); nothing is written
+.Extrapolate(). BilinearForm +=: special elements carrying the dofs of K (with
+condense=True those dofs must be global, else assembly raises); LinearForm and
+Integrate work directly.
+
 Limits: 2D only; transfer paths of kind "closest" (explicit geometries) or
 "quasi-normal" (level sets). Folded gap regions (a gap Jacobian <= 0) make the
 method fail: check() reports them, require_valid() refuses them.
@@ -13,8 +25,10 @@ method fail: check() reports them, require_valid() refuses them.
 
 import numpy as np
 from numpy.polynomial import legendre as L
-from ngsolve import VOL, BitArray, ElementId
+from ngsolve import VOL, BitArray, ElementId, dx
 
+from . import measure
+from ._ngstpm import CloudDifferentialSymbol, CloudIntegral, PointCloud, _AddCloudIntegral
 from .paths import _Ray
 
 KINDS = ("closest", "quasi-normal")
@@ -58,6 +72,7 @@ def extended_elements(p, order, geometry_order=None, pieces=1, allow_folds=False
 class ExtendedElements:
     """Geometry of the extended elements, built once (see extended_elements).
 
+    D_h        BitArray of the elements of the paths (the ordinary part of X.dx);
     elements   BitArray of the boundary elements (owners of facets of Gamma_h);
     facets     BitArray of the facets of Gamma_h;
     Per facet i of Gamma_h (arrays in increasing facet number):
@@ -84,7 +99,7 @@ class ExtendedElements:
         mesh, D = p.mesh, p.elements
         self._ray = None if self.kind == "closest" else _Ray(mesh, p.geo, 1e-12, 50)
         V = np.array([v.point for v in mesh.vertices])[:, :2]
-        self.facets = BitArray(p.facets)
+        self.D_h, self.facets = BitArray(D), BitArray(p.facets)
         nr, owner, ends = [], [], []
         for f in mesh.facets:
             if p.facets[f.nr]:
@@ -107,7 +122,7 @@ class ExtendedElements:
         self._centroids = cen
         self._build_maps()
         self._build_vertices_and_sides()
-        self._report = None
+        self._report = self._gap = None
 
     # ---------------------------------------------------------------- paths ----
     def _ends(self, P):
@@ -243,6 +258,41 @@ class ExtendedElements:
         base = self.sign[i] * np.array([d[1], -d[0]]) / ln
         return S["point"] + np.outer(s, d), ws * ln, base if end else -base, ln
 
+    # ------------------------------------------------------------ measures ----
+    @property
+    def dgap(self):
+        """The gap regions G_F of all facets of Gamma_h: cf * X.dgap is
+        sum_F sum_j w_j cf(P_j) with the points and SIGNED weights of gap_quad.
+
+        At P_j (outside the owning element K) trial functions, TEST functions and
+        GridFunctions in cf are K's polynomials, x, y the point P_j; no
+        .Extrapolate() is written (it raises here). This is the one place where
+        test functions are extrapolated. specialcf.normal raises. BilinearForm
+        (+=, special elements carrying the dofs of K; condense=True needs those
+        dofs global), LinearForm, Integrate. Raises if check() is FAIL, unless
+        allow_folds=True."""
+        self.require_valid()
+        return CloudDifferentialSymbol(self._gap_cloud())
+
+    @property
+    def dx(self):
+        """D_h plus the gap regions: cf * X.dx is cf * dx(definedonelements=X.D_h)
+        + cf * X.dgap (see dgap; test functions are extrapolated in the gaps).
+        X.dx(bonus_intorder=b) passes b to the ordinary part. Raises if check()
+        is FAIL, unless allow_folds=True."""
+        self.require_valid()
+        return CloudDifferentialSymbol(self._gap_cloud(), self.D_h)
+
+    def _gap_cloud(self):
+        """The PointCloud of X.dgap: one cell per facet of Gamma_h (element owner[i],
+        the points and weights of gap_quad(i)), built once."""
+        if self._gap is None:
+            q = [self.gap_quad(i)[:2] for i in range(len(self.facet_nr))]
+            offsets = np.cumsum([0] + [len(w) for _, w in q])
+            self._gap = PointCloud(self.mesh, "X.dgap", self.owner, offsets, np.vstack([P for P, _ in q]),
+                                   np.concatenate([w for _, w in q]))
+        return self._gap
+
     # --------------------------------------------------------------- guard ----
     def check(self):
         """GuardReport (verdict "PASS" | "WARN" | "FAIL", with its reasons).
@@ -354,3 +404,13 @@ class GuardReport:
         return f"GuardReport({self.verdict}: " + ("; ".join(reasons) if reasons else
                                                    f"no fold (min J / max |J| = {self.jmin:.3g}), topology "
                                                    f"valid, no warning") + ")"
+
+
+def _add_cloud(bf, p):
+    """bf += p (a CloudIntegral): the ordinary part of X.dx through NGSolve, the points as special elements."""
+    if p.volume is not None:
+        measure._previous_iadd(bf, p.coef * dx(definedonelements=p.volume, bonus_intorder=p.bonus_intorder))
+    _AddCloudIntegral(bf, p)
+
+
+measure.SPLIT[CloudIntegral] = _add_cloud
