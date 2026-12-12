@@ -8,8 +8,9 @@ from v, shared by the gap regions of the two facets meeting there.
 
 Measures (each calls require_valid() when it is created):
   X.dgap   the gap regions G_F, on the points and signed weights of gap_quad;
-  X.dx     D_h (ordinary dx, bonus_intorder: X.dx(bonus_intorder=b)) plus X.dgap.
-On X.dgap the integration point is a point of the owning element K outside its
+  X.dx     D_h (ordinary dx, bonus_intorder: X.dx(bonus_intorder=b)) plus X.dgap;
+  X.dGamma the pieces Gamma_F, on the points and dl of gamma_quad; X.nu its normal.
+On X.dgap and X.dGamma the integration point is a point of the owning element K outside its
 reference triangle: trial functions, test functions and GridFunctions are K's
 polynomials evaluated there, x, y and any CF of them the physical gap point. This
 is the one place where test functions are extrapolated (Extrapolate, PathIntegral,
@@ -28,7 +29,7 @@ from numpy.polynomial import legendre as L
 from ngsolve import VOL, BitArray, ElementId, dx
 
 from . import measure
-from ._ngstpm import CloudDifferentialSymbol, CloudIntegral, PointCloud, _AddCloudIntegral
+from ._ngstpm import CloudDifferentialSymbol, CloudIntegral, CloudVector, PointCloud, _AddCloudIntegral
 from .paths import _Ray
 
 KINDS = ("closest", "quasi-normal")
@@ -124,7 +125,7 @@ class ExtendedElements:
         self._centroids = cen
         self._build_maps()
         self._build_vertices_and_sides()
-        self._report = self._gap = None
+        self._report = self._gap = self._gamma = None
 
     # ---------------------------------------------------------------- paths ----
     def _ends(self, P):
@@ -286,6 +287,34 @@ class ExtendedElements:
         is FAIL, unless allow_folds=True."""
         self.require_valid()
         return CloudDifferentialSymbol(self._gap_cloud(), self.D_h)
+
+    @property
+    def dGamma(self):
+        """The pieces Gamma_F of all facets of Gamma_h: cf * X.dGamma is
+        sum_F sum_j dl_j cf(X_j) with the points and dl of gamma_quad. Evaluation
+        as on X.dgap (the owning element's trial, test functions and
+        GridFunctions at X_j, x, y the point X_j); X.nu is the normal there.
+        Raises if check() is FAIL, unless allow_folds=True."""
+        self.require_valid()
+        return CloudDifferentialSymbol(self._gamma_cloud())
+
+    @property
+    def nu(self):
+        """Vector CF: the unit normal of Gamma_F (N / dl of gamma_quad), outward of
+        the extended element (out of D_h). Valid only under X.dGamma; evaluating
+        it anywhere else raises."""
+        return CloudVector(self._gamma_cloud(), "X.nu")
+
+    def _gamma_cloud(self):
+        """The PointCloud of X.dGamma: one cell per facet of Gamma_h (element owner[i],
+        the points and dl of gamma_quad(i), the unit normals as vectors), built once."""
+        if self._gamma is None:
+            q = [self.gamma_quad(i) for i in range(len(self.facet_nr))]
+            offsets = np.cumsum([0] + [len(dl) for _, _, dl in q])
+            self._gamma = PointCloud(self.mesh, "X.dGamma", self.owner, offsets, np.vstack([P for P, _, _ in q]),
+                                     np.concatenate([dl for _, _, dl in q]),
+                                     vectors=np.vstack([N / dl[:, None] for _, N, dl in q]))
+        return self._gamma
 
     def _gap_cloud(self):
         """The PointCloud of X.dgap: one cell per facet of Gamma_h (element owner[i],

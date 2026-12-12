@@ -3,7 +3,7 @@
 
 #include <python_ngstd.hpp>
 
-// The measures of the extended elements (X.dgap, X.dx; ngstpm/extended.py): point
+// The measures of the extended elements (X.dgap, X.dx, X.dGamma; ngstpm/extended.py): point
 // clouds of quadrature points outside their elements, DifferentialSymbol/Integral
 // subclasses, their linear form integrator and special element group.
 void ExportExtended (pybind11::module & m);

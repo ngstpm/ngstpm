@@ -20,6 +20,9 @@ using namespace ngstpm;
 //  - LinearForm: CloudLFI (element K gets its cells). Integrate: the override.
 //  - X.dx (volume set): plus the ordinary dx on the elements `volume` (D_h),
 //    with bonus_intorder; in a BilinearForm the Python hook adds that part.
+//  - Per-point vectors (X.nu on X.dGamma): CloudVectorCF reads them through a
+//    thread-local binding (cloud, cell) set while a cell is evaluated, and the
+//    point number i of the rule (ip.Nr()); without that binding it raises.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -33,21 +36,70 @@ public:
   Array<size_t> first;                  // cell c: points first[c] .. first[c+1]-1
   Array<Vec<2>> pts;                    // physical points
   Array<double> w;                      // signed weights
+  Array<Vec<2>> vec;                    // per-point vectors (X.nu), empty: none
   std::map<int, Array<size_t>> cells;   // element -> its cells
 
   size_t NCells () const { return el.Size(); }
   size_t NPoints (size_t c) const { return first[c+1] - first[c]; }
   double Weight (size_t c, size_t i) const { return w[first[c] + i]; }
 
-  // the points of cell c as integration points of its element, outside its reference element
+  // the points of cell c as integration points of its element, outside its reference element;
+  // point i has ip.Nr() = i
   const BaseMappedIntegrationRule & Rule (size_t c, LocalHeap & lh) const
   {
     const ElementTransformation & trafo = ma->GetTrafo (ElementId(VOL, el[c]), lh);
     IntegrationPoint ipc(1.0/3, 1.0/3, 0, 0);
     MappedIntegrationPoint<2,2> centre(ipc, trafo);
     IntegrationRule & ir = *new (lh) IntegrationRule (NPoints(c), lh);
-    for (size_t i = 0; i < NPoints(c); i++) ir[i] = MoveTo<2> (centre, pts[first[c] + i]);
+    for (size_t i = 0; i < NPoints(c); i++) { ir[i] = MoveTo<2> (centre, pts[first[c] + i]); ir[i].SetNr (i); }
     return trafo (ir, lh);
+  }
+};
+
+// The cell being evaluated, per thread (assembly of a cell, a linear form element, Integrate).
+struct CloudBinding { const PointCloud * pc; size_t c; };
+thread_local const CloudBinding * cloud_binding = nullptr;
+
+class CloudGuard
+{
+  CloudBinding b;
+  const CloudBinding * prev;
+public:
+  CloudGuard (const PointCloud & pc, size_t c) : b{&pc, c}, prev(cloud_binding) { cloud_binding = &b; }
+  ~CloudGuard () { cloud_binding = prev; }
+  CloudGuard (const CloudGuard &) = delete;
+  CloudGuard & operator= (const CloudGuard &) = delete;
+};
+
+// the number in the cloud of the point mip of the bound cell of pc; raises if pc is not bound
+size_t BoundPoint (const PointCloud & pc, const string & what, const BaseMappedIntegrationPoint & mip)
+{
+  auto b = cloud_binding;
+  if (!b || b->pc != &pc) throw Exception (what + " is defined only under " + pc.name);
+  int i = mip.IP().Nr();
+  if (i < 0 || size_t(i) >= pc.NPoints (b->c))
+    throw Exception (what + ": a point that is not a point of the bound cell of " + pc.name);
+  return pc.first[b->c] + i;
+}
+
+// X.nu: the per-point vector of the cloud, valid only while one of its cells is bound
+class CloudVectorCF : public CoefficientFunction
+{
+  shared_ptr<PointCloud> pc;
+  string name;
+public:
+  CloudVectorCF (shared_ptr<PointCloud> apc, string aname) : CoefficientFunction(2), pc(apc), name(aname)
+  {
+    if (pc->vec.Size() != pc->pts.Size()) throw Exception (name + ": the cloud " + pc->name + " has no vectors");
+  }
+  string GetDescription () const override { return name; }
+  using CoefficientFunction::Evaluate;
+  double Evaluate (const BaseMappedIntegrationPoint & mip) const override
+  { throw Exception (name + ": a vector"); }
+  void Evaluate (const BaseMappedIntegrationPoint & mip, FlatVector<> result) const override
+  {
+    auto & v = pc->vec[BoundPoint (*pc, name, mip)];
+    result(0) = v(0); result(1) = v(1);
   }
 };
 
@@ -119,6 +171,7 @@ public:
                                "must be global (X.setup(fes) before creating the form)");
     Dofs (c, dn);
     const BaseMappedIntegrationRule & mir = pc->Rule (c, lh);
+    CloudGuard guard (*pc, c);
     size_t np = mir.Size(), nd = fel.GetNDof();
     FlatMatrix<double> M(nd, nd, lh);
     M = 0.0;
@@ -220,6 +273,7 @@ public:
       {
         HeapReset hr(lh);
         const BaseMappedIntegrationRule & mir = pc->Rule (c, lh);
+        CloudGuard guard (*pc, c);
         size_t np = mir.Size();
         auto & trafo = const_cast<ElementTransformation&> (mir.GetTransformation());
         ProxyUserData ud;
@@ -260,6 +314,7 @@ double IntegrateCloud (const PointCloud & pc, CoefficientFunction & cf, LocalHea
     {
       HeapReset hr(lh);
       const BaseMappedIntegrationRule & mir = pc.Rule (c, lh);
+      CloudGuard guard (pc, c);
       FlatMatrix<double> val(mir.Size(), 1, lh);
       cf.Evaluate (mir, val);
       for (size_t i = 0; i < mir.Size(); i++) sum += pc.Weight (c, i) * val(i, 0);
@@ -331,13 +386,15 @@ void ExportExtended (py::module & m)
       "elements[c] and the points offsets[c] .. offsets[c+1]-1 (physical, in general outside\n"
       "the element; points (n, 2), signed weights (n,)). 2D.")
     .def (py::init ([] (shared_ptr<MeshAccess> ma, string name, IntArray elements, IntArray offsets,
-                        DoubleArray points, DoubleArray weights)
+                        DoubleArray points, DoubleArray weights, std::optional<DoubleArray> vectors)
                     {
                       if (ma->GetDimension() != 2) throw Exception ("PointCloud: 2D only");
                       size_t nc = elements.size(), n = weights.size();
                       if (size_t(offsets.size()) != nc + 1 || offsets.at(0) != 0 || size_t(offsets.at(nc)) != n
                           || points.ndim() != 2 || size_t(points.shape(0)) != n || points.shape(1) != 2)
                         throw Exception ("PointCloud: offsets (ncell + 1, from 0 to n), points (n, 2), weights (n,)");
+                      if (vectors && (vectors->ndim() != 2 || size_t(vectors->shape(0)) != n || vectors->shape(1) != 2))
+                        throw Exception ("PointCloud: vectors (n, 2)");
                       auto pc = new PointCloud;
                       pc->ma = ma; pc->name = name;
                       for (size_t c = 0; c < nc; c++)
@@ -354,13 +411,18 @@ void ExportExtended (py::module & m)
                         {
                           pc->pts.Append (Vec<2> (points.at(i, 0), points.at(i, 1)));
                           pc->w.Append (weights.at(i));
+                          if (vectors) pc->vec.Append (Vec<2> (vectors->at(i, 0), vectors->at(i, 1)));
                         }
                       return pc;
                     }),
           py::arg("mesh"), py::arg("name"), py::arg("elements"), py::arg("offsets"), py::arg("points"),
-          py::arg("weights"))
+          py::arg("weights"), py::arg("vectors") = py::none())
     .def_property_readonly ("name", [] (PointCloud & self) { return self.name; })
     .def_property_readonly ("ncell", [] (PointCloud & self) { return self.NCells(); });
+
+  m.def ("CloudVector", [] (shared_ptr<PointCloud> pc, string name) -> shared_ptr<CoefficientFunction>
+         { return make_shared<CloudVectorCF> (pc, name); }, py::arg("cloud"), py::arg("name"),
+         "The vectors of the cloud's points (X.nu) as a vector CF; valid only under the cloud's measure.");
 
   py::class_<CloudDifferentialSymbol, DifferentialSymbol> (m, "CloudDifferentialSymbol",
       "Integration over a PointCloud (X.dgap); with volume (a BitArray), plus the ordinary dx on\n"
