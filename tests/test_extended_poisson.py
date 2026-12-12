@@ -325,19 +325,31 @@ def test_8_smallest_singular_value_over_a_window_of_radii(monkeypatch):
     assert max(ext) / min(ext) < 2
 
 
+DEFAULT_CLOSURE = Path(__file__).parent / "data" / "default_closure_40579ca.npz"
+
+
 def test_9_the_default_closure_is_unchanged():
-    """No neumann argument and neumann="extrapolated" give bitwise the same solution (the
-    numbers of the original code path are checked by tests/test_tpm.py); any other value raises."""
-    mesh = background_mesh(0.3)
-    U, Q, F = patch_solution(2)
-    phi = level_set("flower", R)
-    vecs = []
-    for kw in ({}, {"neumann": "extrapolated"}):
-        comps, _ = pn.solve(mesh, 2, fex, uex, Q, phi, **kw)
-        vecs.append(np.concatenate([c.vec.FV().NumPy() for c in comps]))
-    assert np.array_equal(vecs[0], vecs[1]) and np.abs(vecs[0]).max() > 0
+    """The default closure (no neumann argument, and neumann="extrapolated") reproduces the
+    solution vectors of the code before the extended closure (commit 40579ca, stored in
+    tests/data/default_closure_40579ca.npz): disk of radius 0.6, h = 0.2, k = 1, 2, u =
+    sin(pi x) cos(pi y). Relative max-norm difference <= 1e-12, not bitwise: the stored file
+    is compared on other machines too (BLAS/LAPACK and sparse solvers may differ in the last
+    bits); on the machine that wrote it the vectors are bitwise equal. Any other value raises."""
+    from ngsolve import sqrt
+    ref = np.load(DEFAULT_CLOSURE)
+    mesh = background_mesh(0.2)
+    disk = lambda X, Y: 0.6 - sqrt(X * X + Y * Y)
+    Q = lambda X, Y: CF((-pi * cos(pi * X) * cos(pi * Y), pi * sin(pi * X) * sin(pi * Y)))
+    for k in (1, 2):
+        old = ref[f"poisson_k{k}"]
+        for kw in ({}, {"neumann": "extrapolated"}):
+            comps, _ = pn.solve(mesh, k, fex, uex, Q, disk, **kw)
+            new = np.concatenate([c.vec.FV().NumPy() for c in comps])
+            d = np.abs(new - old).max() / np.abs(old).max() if new.shape == old.shape else np.inf
+            print(f"k={k} {kw}: relative difference {d:.1e}, bitwise {np.array_equal(new, old)}")
+            assert d <= 1e-12
     with pytest.raises(ValueError, match="neumann"):
-        pn.solve(mesh, 2, fex, uex, Q, phi, neumann="extend")
+        pn.solve(mesh, 2, fex, uex, Q, disk, neumann="extend")
 
 
 def test_10_a_folded_mesh_raises_unless_allowed(monkeypatch, capsys):

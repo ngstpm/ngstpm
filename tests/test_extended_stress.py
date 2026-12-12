@@ -287,18 +287,29 @@ def test_5_nearly_incompressible_elasticity(k):
 
 # ------------------------------------------------------------ the switch ----
 def test_6_the_default_closure_is_unchanged():
-    """No neumann argument and neumann="extrapolated" give bitwise the same solution (the
-    numbers of the original code path are checked by tests/test_elasticity_tpm.py and
-    tests/test_stokes_stress_tpm.py); any other value raises."""
-    mesh = background_mesh(0.3)
+    """The default closure (no neumann argument, and neumann="extrapolated") reproduces the
+    solution vectors of the code before the extended closure (commit 40579ca, stored in
+    tests/data/default_closure_40579ca.npz): the disk of en.PHI, h = 0.2, k = 1, 2, the data
+    of SMOOTH (elasticity, lam = mu = 1) and st.U, st.P (Stokes, mu = 1). Relative max-norm
+    difference <= 1e-12, not bitwise: the stored file is compared on other machines too
+    (BLAS/LAPACK and sparse solvers may differ in the last bits); on the machine that wrote
+    it the vectors are bitwise equal. Any other value raises."""
+    ref = np.load(Path(__file__).parent / "data" / "default_closure_40579ca.npz")
+    mesh = background_mesh(0.2)
     sigma, _, f = manufactured(SMOOTH, 1.0, 1.0)
     s2, _, f2 = st.manufactured(st.U, st.P, 1.0)
-    for name, call in (("elasticity", lambda **kw: en.solve(mesh, 2, 1.0, 1.0, f, SMOOTH, at(sigma), en.PHI, **kw)[0]),
-                       ("stokes", lambda **kw: sn.solve(mesh, 2, 1.0, f2, st.U, at(s2), sn.PHI, **kw)[0])):
-        vecs = [call(**kw)[1].gfu.vec.FV().NumPy().copy() for kw in ({}, {"neumann": "extrapolated"})]
-        assert np.array_equal(vecs[0], vecs[1]) and np.abs(vecs[0]).max() > 0, name
-        with pytest.raises(ValueError, match="neumann"):
-            call(neumann="extend")
+    for k in (1, 2):
+        for name, call in (("elasticity", lambda **kw: en.solve(mesh, k, 1.0, 1.0, f, SMOOTH, at(sigma), en.PHI,
+                                                                **kw)[0]),
+                           ("stokes", lambda **kw: sn.solve(mesh, k, 1.0, f2, st.U, at(s2), sn.PHI, **kw)[0])):
+            old = ref[f"{name}_k{k}"]
+            for kw in ({}, {"neumann": "extrapolated"}):
+                new = call(**kw)[1].gfu.vec.FV().NumPy()
+                d = np.abs(new - old).max() / np.abs(old).max() if new.shape == old.shape else np.inf
+                print(f"{name} k={k} {kw}: relative difference {d:.1e}, bitwise {np.array_equal(new, old)}")
+                assert d <= 1e-12, name
+            with pytest.raises(ValueError, match="neumann"):
+                call(neumann="extend")
 
 
 @pytest.mark.parametrize("problem", ["elasticity", "stokes"])
