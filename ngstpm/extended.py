@@ -28,9 +28,10 @@ method fail: check() reports them, require_valid() refuses them.
 
 import numpy as np
 from numpy.polynomial import legendre as L
-from ngsolve import CF, VOL, BitArray, CoefficientFunction, ElementId, dx
+from ngsolve import CF, COUPLING_TYPE, FACET, VOL, BitArray, CoefficientFunction, ElementId, NodeId, dx
 
 from . import measure
+from .geometry import _FacetMeasure
 from ._ngstpm import CloudDifferentialSymbol, CloudIntegral, CloudSide, CloudVector, PointCloud, _AddCloudIntegral
 from .paths import _Ray
 
@@ -383,6 +384,45 @@ class ExtendedElements:
             self._gap = PointCloud(self.mesh, "X.dgap", self.owner, offsets, np.vstack([P for P, _ in q]),
                                    np.concatenate([w for _, w in q]))
         return self._gap
+
+    @property
+    def dF(self):
+        """The element boundaries of D_h without the facets of Gamma_h: cf * X.dF
+        is the one-sided cf * dx(element_boundary=True, definedonelements=X.D_h)
+        with the indicator of the other facets (interior facets of D_h and mesh
+        boundary facets) multiplied into the integrand, as interior_ds and
+        boundary_ds; specialcf.normal is K's outward normal. On the facets of
+        Gamma_h the integrand is multiplied by exactly 0. X.dF(bonus_intorder=b)
+        passes options through. Raises if check() is FAIL, unless allow_folds=True."""
+        self.require_valid()
+        F = BitArray(self.mesh.nfacet)
+        F.Clear()
+        for f in self.mesh.facets:
+            F[f.nr] = not self.facets[f.nr] and any(self.D_h[e.nr] for e in f.elements)
+        return _FacetMeasure.on(self.mesh, self.D_h, F, {})
+
+    def setup(self, fes):
+        """Coupling types of fes for static condensation with the extended elements:
+        every LOCAL_DOF of a boundary element (X.elements) becomes INTERFACE_DOF,
+        so that BilinearForm(fes, condense=True) keeps the (q, u) unknowns of the
+        boundary elements in the global system, and every dof on a facet of
+        Gamma_h (X.facets) becomes UNUSED_DOF (the method has no unknown there:
+        FreeDofs() and FreeDofs(coupling=True) leave it out). fes is the space the
+        forms are built on (a compound space such as restrict(VectorL2) *
+        restrict(L2) * restrict(FacetFESpace), or a single space); the types are set
+        on fes itself, with its dof numbers (types set on the components of a
+        compound space that is already built do not reach it), and
+        fes.FinalizeUpdate() recomputes its free dofs. Call it once fes is built and
+        before the BilinearForm is created; fes.Update() resets the types."""
+        for K in np.flatnonzero(self.elements):
+            for d in fes.GetDofNrs(ElementId(VOL, int(K))):
+                if d >= 0 and fes.CouplingType(d) == COUPLING_TYPE.LOCAL_DOF:
+                    fes.SetCouplingType(d, COUPLING_TYPE.INTERFACE_DOF)
+        for f in self.facet_nr:
+            for d in fes.GetDofNrs(NodeId(FACET, int(f))):
+                if d >= 0:
+                    fes.SetCouplingType(d, COUPLING_TYPE.UNUSED_DOF)
+        fes.FinalizeUpdate()
 
     # --------------------------------------------------------------- guard ----
     def check(self):
