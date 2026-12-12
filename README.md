@@ -212,6 +212,86 @@ extrapolation `u_h|K(y)` without it.
 ax = plot(uh, p, extend=True, gradient=-qh, cmap="jet")   # q = -grad u
 ```
 
+### Neumann conditions on carved meshes: extended elements
+
+A Neumann (or traction) condition on `Gamma` has two closures on a carved
+mesh. You choose one with the argument `neumann=`; nothing is chosen
+automatically.
+
+- `neumann="extrapolated"` (the default): the equation of `uhat` on `Gamma_h`
+  is the flux transferred to the end of the path,
+  `q.Extrapolate(xbar)*nubar + tau*(u - uhat) = gN(xbar)`. It is exact for
+  polynomial solutions of degree k, but it loses robustness when the gap
+  between `Gamma_h` and `Gamma` is of order h, as on carved meshes: the errors
+  decrease, but below order k + 1.
+- `neumann="extended"` (X-TPM-HDG): each element with a facet on `Gamma_h` is
+  extended by the region swept by its transfer paths. The HDG equations are
+  posed on the extended element, and the traces on the image of the facet on
+  `Gamma` and on the sides (the paths from the vertices of `Gamma_h`) are
+  eliminated in closed form. Use it for carved meshes. The examples report
+  order k + 1 for the flux (or stress) and for `u`.
+
+The Poisson example, abridged (`X.dx` is `D_h` plus the gap regions, `X.dF` the
+element boundaries without the facets of `Gamma_h`, `X.dGamma` the pieces of
+`Gamma`, `X.dS` the sides):
+
+```python
+X = extended_elements(p, order=order, allow_folds=False)   # p = transfer_paths(...)
+report = X.check()                                         # GuardReport: PASS, WARN or FAIL
+X.require_valid()                                          # raises on FAIL unless allow_folds=True
+X.setup(fes)                                               # before the BilinearForm
+lhs += q*r*X.dx - u*div(r)*X.dx + uhat*(r*n)*X.dF
+lhs += -q*grad(v)*X.dx + qhat_n*v*X.dF
+rhs += f * v * X.dx
+lhs += (u + q*X.nu/tau) * (r*X.nu) * X.dGamma              # Gamma_F
+rhs += gN_nu/tau * (r*X.nu) * X.dGamma - gN_nu * v * X.dGamma     # gN_nu = gN(x, y) * X.nu
+uS = X.avg(u) + X.jump(q)*X.nS/(2*tau)                     # sides
+qS = X.avg(q)*X.nS + tau/2*X.jump(u)
+lhs += (uS * (X.jump(r)*X.nS) + qS * X.jump(v)) * X.dS
+```
+
+The three examples take the switch as an argument of `solve`:
+`poisson_tpm_neumann.solve(..., neumann="extended", allow_folds=False)`, and
+likewise `elasticity_tpm_neumann.solve` and `stokes_stress_tpm_neumann.solve`.
+`poisson_tpm_neumann.py` has no flags: it prints both closures side by side.
+The other two take the flags `--neumann {extrapolated,extended}` and
+`--allow-folds`:
+
+```
+python examples/poisson_tpm_neumann.py
+python examples/elasticity_tpm_neumann.py --k 2 --h 0.1 0.05 --neumann extended
+python examples/stokes_stress_tpm_neumann.py --k 2 --h 0.1 0.05 --neumann extended
+```
+
+The guard. `X.check()` returns a `GuardReport` with the verdict `"PASS"`,
+`"WARN"` or `"FAIL"` and the reasons (`report.fail`, `report.warn`). FAIL
+means a folded gap region (a gap Jacobian <= 0 at a quadrature point), a vertex
+of `Gamma_h` with a number of facets other than two, or an element with all its
+facets on `Gamma_h`. The measures `X.dx`, `X.dgap`, `X.dF`, `X.dGamma` and `X.dS`
+raise on FAIL, unless you pass `allow_folds=True`. WARN (a deep gap on a curved
+boundary, `Gamma_F` far from `Gamma`, normals of `Gamma_F` and `Gamma` that
+differ) is reported and does not stop.
+
+Cost and data:
+
+- The gap regions are integrated by quadrature, with rules fixed by `order` and
+  `geometry_order`.
+- `f` must be defined in the gap, outside `D_h`.
+- The `(q, u)` unknowns of the boundary elements stay in the condensed
+  system (`X.setup(fes)` makes them global). The facet unknowns on `Gamma_h`
+  are unused.
+
+Limits:
+
+- 2D only, triangles only, paths of kind `"closest"` or `"quasi-normal"`.
+- Folded gap regions make the method fail.
+- The gap is a polynomial interpolant of the paths, of degree `geometry_order`
+  (default k + 3).
+- In the stress formulations (elasticity, Stokes) the rotation loses about half
+  an order on the boundary elements.
+- Elasticity ignores `full`, and the Stokes example does not support `convect`
+  with `"extended"`.
+
 ## Examples and tests
 
 ```
