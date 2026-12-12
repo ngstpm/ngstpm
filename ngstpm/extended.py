@@ -107,6 +107,8 @@ class ExtendedElements:
                 owner.append([e.nr for e in f.elements if D[e.nr]][0])
                 ends.append([v.nr for v in f.vertices])
         self.facet_nr, self.owner, self.ends = np.array(nr, int), np.array(owner, int), np.array(ends, int).reshape(-1, 2)
+        if any(len(mesh[ElementId(VOL, int(K))].vertices) != 3 for K in self.owner):
+            raise ValueError("extended_elements: triangles only")
         self.elements = BitArray(mesh.ne)
         self.elements.Clear()
         for K in self.owner:
@@ -137,10 +139,11 @@ class ExtendedElements:
         inner_xi = np.concatenate([(j + lob[1:-1]) / npc for j in range(npc)] + [np.arange(1, npc) / npc])
         vpath = {}                     # vertex number -> end of its path, evaluated once
         groups, seen = [], set()
-        for i in range(nf):
-            nv = [int(v) for v in self.ends[i] if int(v) not in seen]
+        for i in range(nf):            # both end vertices in every group: it spans the facet (the ray's h)
+            ev = [int(v) for v in self.ends[i]]
+            nv = [v for v in ev if v not in seen]
             seen.update(nv)
-            P = np.vstack([self._point(v) for v in nv] + [self._x(i, inner_xi)])
+            P = np.vstack([self._point(v) for v in ev] + [self._x(i, inner_xi)])
             groups.append((nv, P))
         if self.kind == "closest":     # vectorised: one call for all points
             allP = np.vstack([P for _, P in groups])
@@ -152,10 +155,11 @@ class ExtendedElements:
         else:                          # the ray's tolerance is relative to the size of the group: one facet
             out = [self._ends(P) for _, P in groups]
         nodes = []
-        for (nv, _), Xg in zip(groups, out):
-            for j, v in enumerate(nv):
-                vpath[v] = Xg[j]
-            nodes.append(Xg[len(nv):])
+        for i, ((nv, _), Xg) in enumerate(zip(groups, out)):
+            for j, v in enumerate(self.ends[i]):
+                if int(v) in nv:       # the first evaluation of each vertex only
+                    vpath[int(v)] = Xg[j]
+            nodes.append(Xg[2:])
         self._vpath = vpath
         Vm = L.legvander(2 * lob - 1, m)
         self.coef = np.zeros((nf, npc, m + 1, 2))

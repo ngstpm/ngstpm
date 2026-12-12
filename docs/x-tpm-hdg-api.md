@@ -84,7 +84,8 @@ How things are evaluated (no user action needed):
   `ngstpm/extended.py`.
 - Quadrature: gap `(k + 1) m + 2` points along the facet per piece, `k + 3` along
   the path; Gamma_F the same facet rule; sides `k + 2` (prototype values);
-  `bonus_intorder` accepted by each measure.
+  `X.dx(bonus_intorder=b)` raises the order of its ordinary part on D_h only; the
+  rules of the gaps, Gamma_F and the sides are fixed by `order` and `geometry_order`.
 
 Poisson with the Neumann condition on Gamma (flux `q.n + tau (u - uhat)`):
 

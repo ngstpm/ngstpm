@@ -91,13 +91,13 @@ public:
     for (auto p : test) if (p->GetFESpace() != fes) throw Exception (pc->name + ": test function of another space than the form's");
   }
 
-  // condense=True: the element-local dofs of the cell's element become NO_DOF_NR
+  // condense=True: the element-local or hidden dofs of the cell's element become NO_DOF_NR
   void Dofs (size_t c, Array<DofId> & dn) const
   {
     fes->GetDofNrs (ElementId(VOL, pc->el[c]), dn);
     if (condense)
       for (auto & d : dn)
-        if (IsRegularDof(d) && fes->GetDofCouplingType(d) == LOCAL_DOF) d = NO_DOF_NR;
+        if (IsRegularDof(d) && (fes->GetDofCouplingType(d) & CONDENSABLE_DOF)) d = NO_DOF_NR;
   }
 
   // emit(dofs, elmat, ei, lh): rows and columns the dofs of the cell's element
@@ -113,8 +113,8 @@ public:
       for (auto plist : { &trial, &test })
         for (auto p : *plist)
           for (auto j : p->Evaluator()->UsedDofs (fel))
-            if (IsRegularDof(dn[j]) && fes->GetDofCouplingType(dn[j]) == LOCAL_DOF)
-              throw Exception (pc->name + " with condense=True: '" + p->Evaluator()->Name() + "' has element-local "
+            if (IsRegularDof(dn[j]) && (fes->GetDofCouplingType(dn[j]) & CONDENSABLE_DOF))
+              throw Exception (pc->name + " with condense=True: '" + p->Evaluator()->Name() + "' has element-local or hidden "
                                "dofs on element " + ToString(ei.Nr()) + "; the dofs of the extended elements "
                                "must be global (X.setup(fes) before creating the form)");
     Dofs (c, dn);

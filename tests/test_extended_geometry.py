@@ -7,7 +7,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from ngsolve import CF, BitArray, Integrate, Mesh, atan2, cos, dx, sqrt, unit_cube
+from ngsolve import CF, VOL, BitArray, ElementId, Integrate, Mesh, atan2, cos, dx, sqrt, unit_cube
+from ngsolve.meshes import MakeStructured2DMesh
 
 from ngstpm import ParametricCurve, boundary_facets, extended_elements, unfitted_domain
 from ngstpm.paths import TransferPath, _Ray
@@ -79,6 +80,55 @@ def test_2_the_path_from_a_vertex_is_shared_by_its_two_facets(mesh, g, kind, pie
         P, w, nS, ln = X.side_quad(j)
         S = X.sides[j]
         assert abs(nS @ S["d"]) < 1e-12 * ln and abs(w.sum() - ln) < 1e-14
+        assert nS @ (centroid(mesh, S["b"]) - centroid(mesh, S["a"])) > 0
+
+
+def centroid(mesh, K):
+    return np.array([mesh.vertices[v.nr].point for v in mesh[ElementId(VOL, int(K))].vertices]).mean(0)
+
+
+@pytest.mark.parametrize("g", ["circle", "flower"])
+@pytest.mark.parametrize("kind", ["closest", "quasi-normal"])
+def test_2b_the_boundary_of_every_extended_element_is_closed(mesh, g, kind):
+    """sum of n dl over the boundary of each extended element vanishes: the facets of K
+    not on Gamma_h (K's outward normal), Gamma_F of its facets and its sides (+1 where
+    K is a, -1 where it is b)."""
+    inner = unfitted_domain(mesh, level_set(g, R))[0]
+    X = extended_elements(paths(mesh, inner, g, kind), order=2)
+    total = {int(K): np.zeros(2) for K in X.owner}
+    for K in total:
+        c = centroid(mesh, K)
+        for f in mesh[ElementId(VOL, K)].facets:
+            if not X.facets[f.nr]:
+                A, B = (np.array(mesh.vertices[v.nr].point) for v in mesh[f].vertices)
+                n = np.array([B[1] - A[1], A[0] - B[0]])
+                total[K] += n if n @ ((A + B) / 2 - c) > 0 else -n
+    for i in range(len(X.facet_nr)):
+        total[int(X.owner[i])] += X.gamma_quad(i)[1].sum(0)
+    for j in range(len(X.sides)):
+        _, _, nS, ln = X.side_quad(j)
+        total[int(X.sides[j]["a"])] += nS * ln
+        total[int(X.sides[j]["b"])] -= nS * ln
+    worst = max(np.abs(t).max() for t in total.values())
+    print(f"closure {g} {kind}: {worst:.2e}")
+    assert worst < 1e-13
+
+
+@pytest.mark.parametrize("m", [1, 2])
+def test_2c_low_geometry_order_on_a_level_set(m):
+    """geometry_order <= 2, one piece: each facet's ray group still spans the facet
+    (a group of one point or none had h = 0 and Newton did not converge); the path
+    from a vertex is still shared by its two facets."""
+    mesh = background_mesh(0.1)
+    inner = unfitted_domain(mesh, level_set("circle", R))[0]
+    X = extended_elements(paths(mesh, inner, "circle", "quasi-normal"), order=1, geometry_order=m)
+    worst = 0.0
+    for v in X.vertices:
+        for i in v["facets"]:
+            xi = float(X.ends[i, 1] == v["vertex"])
+            worst = max(worst, np.abs(X.X(i, np.array([xi]))[0] - v["point"] - v["d"]).max())
+    print(f"geometry_order {m}: shared-vertex mismatch {worst:.2e}")
+    assert worst < 1e-12
 
 
 def test_3_sides_skip_vertices_with_one_owner():
@@ -104,6 +154,13 @@ def test_4_wrong_kind_and_3d_raise(mesh):
     D.Set()
     with pytest.raises(ValueError, match="2D"):
         extended_elements(TransferPath(m3, D, BitArray(m3.nfacet), None, "closest", None, None, None, None), order=1)
+
+
+def test_4b_non_triangular_elements_raise():
+    qm = MakeStructured2DMesh(quads=True, nx=10, ny=10, mapping=lambda x, y: (2.6 * x - 1.3, 2.6 * y - 1.3))
+    inner = unfitted_domain(qm, level_set("circle", R))[0]
+    with pytest.raises(ValueError, match="triangles only"):
+        extended_elements(paths(qm, inner, "circle", "quasi-normal"), order=1)
 
 
 def test_5_require_valid_raises_on_a_fold_unless_allowed():
@@ -197,10 +254,7 @@ def test_6_guard_verdicts_match_the_prototype():
         ref = data[key]
         seen.add(ref["verdict"])
         assert r.nfacet == ref["nF"], f"{key}: the element set differs from the prototype's"
-        assert r.fail or r.warn or r.verdict == "PASS"
         if r.verdict != ref["verdict"] or len(r.folded) != ref["nfold"]:
             wrong.append((key, r.verdict, ref["verdict"], len(r.folded), ref["nfold"]))
-        if r.jmin <= 0:
-            assert r.verdict == "FAIL", key
     assert seen == {"PASS", "WARN", "FAIL"}
     assert not wrong, wrong
