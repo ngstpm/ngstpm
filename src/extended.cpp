@@ -179,8 +179,20 @@ int Which (const ProxyFunction & p)
   return sd ? sd->which : 0;
 }
 
-// the trial and test functions of cf; cf scalar; specialcf.normal has no meaning on a cloud. On a
-// two-element cloud every trial/test function and GridFunction must be wrapped in X.a / X.b.
+// specialcf.normal and specialcf.tangential have no meaning at the points of a cloud (the
+// tangential CF has no description of its own: its type name)
+void RefuseFacetVectors (const string & name, CoefficientFunction & node)
+{
+  string d = node.GetDescription();
+  if (d == "normal vector")
+    throw Exception (name + ": specialcf.normal is not defined at the points of this measure");
+  if (d.find ("TangentialVectorCF") != string::npos)
+    throw Exception (name + ": specialcf.tangential is not defined at the points of this measure");
+}
+
+// the trial and test functions of cf; cf scalar; specialcf.normal, specialcf.tangential have no
+// meaning on a cloud. On a two-element cloud every trial/test function, GridFunction and
+// specialcf.mesh_size must be wrapped in X.a / X.b.
 void Proxies (const PointCloud & pc, CoefficientFunction & cf, Array<ProxyFunction*> & trial,
               Array<ProxyFunction*> & test)
 {
@@ -188,10 +200,12 @@ void Proxies (const PointCloud & pc, CoefficientFunction & cf, Array<ProxyFuncti
   if (cf.Dimension() != 1) throw Exception (name + ": scalar integrand expected");
   cf.TraverseTree ([&] (CoefficientFunction & node)
   {
-    if (node.GetDescription() == "normal vector")
-      throw Exception (name + ": specialcf.normal is not defined at the points of this measure");
+    RefuseFacetVectors (name, node);
     if (pc.two && dynamic_cast<GridFunctionCoefficientFunction*> (&node))
       throw Exception (name + ": a GridFunction under this measure must be wrapped in X.a(...) or X.b(...)");
+    if (pc.two && node.GetDescription().find ("MeshSizeCF") != string::npos)
+      throw Exception (name + ": specialcf.mesh_size under this measure must be wrapped in X.a(...), X.b(...) "
+                       "or X.avg(...) to choose the element of the side");
     auto p = dynamic_cast<ProxyFunction*> (&node);
     if (!p) return;
     if (dynamic_cast<const ExtrapolateDiffOp*> (p->Evaluator().get()))
@@ -367,7 +381,10 @@ public:
     Array<ProxyFunction*> trial;
     Proxies (*pc, *cf, trial, test);
     if (trial.Size()) throw Exception (pc->name + " in a LinearForm: trial function in the integrand");
-    if (test.Size() == 0) throw Exception (pc->name + " in a LinearForm: no test function in the integrand");
+    // an integrand that is identically 0 (NGSolve simplifies e.g. CF(0) * v to a zero CF, which has
+    // no test function) contributes nothing, as in NGSolve's own linear forms
+    if (test.Size() == 0 && !cf->IsZeroCF())
+      throw Exception (pc->name + " in a LinearForm: no test function in the integrand");
     for (auto t : test)
       if (t->GetFESpace()->GetMeshAccess() != pc->ma)
         throw Exception (pc->name + " in a LinearForm: the test function's space is not on the mesh of the measure");
@@ -384,7 +401,13 @@ public:
     elvec = 0.0;
     if (vol && volume->Test(K)) vol->CalcElementVector (fel, eltrans, elvec, lh);
     auto it = pc->cells.find (K);
-    if (it == pc->cells.end()) return;
+    if (it == pc->cells.end() || test.Size() == 0) return;     // test empty: a zero integrand
+    for (ProxyFunction * t : test)        // the form's space is not visible here: its element's dof count
+      {
+        HeapReset hr(lh);
+        if (t->GetFESpace()->GetFE (ElementId(VOL, K), lh).GetNDof() != fel.GetNDof())
+          throw Exception (pc->name + " in a LinearForm: test function of another space than the form's");
+      }
     for (size_t c : it->second)
       {
         HeapReset hr(lh);
@@ -422,7 +445,8 @@ public:
   }
 };
 
-double IntegrateCloud (const PointCloud & pc, CoefficientFunction & cf, LocalHeap & lh)
+// ew nonempty (element_wise): each cell's sum is added to the entry of its element (element a)
+double IntegrateCloud (const PointCloud & pc, CoefficientFunction & cf, LocalHeap & lh, FlatVector<double> ew)
 {
   Array<ProxyFunction*> trial, test;
   Proxies (pc, cf, trial, test);
@@ -435,7 +459,10 @@ double IntegrateCloud (const PointCloud & pc, CoefficientFunction & cf, LocalHea
       CloudGuard guard (pc, c, mir[0], mir[1]);
       FlatMatrix<double> val(mir[0]->Size(), 1, lh);
       cf.Evaluate (*mir[0], val);
-      for (size_t i = 0; i < mir[0]->Size(); i++) sum += pc.Weight (c, i) * val(i, 0);
+      double cell = 0;
+      for (size_t i = 0; i < mir[0]->Size(); i++) cell += pc.Weight (c, i) * val(i, 0);
+      sum += cell;
+      if (ew.Size()) ew(pc.el[c]) += cell;
     }
   return sum;
 }
@@ -457,12 +484,12 @@ public:
     return d;
   }
 
-  // element_wise: only the ordinary part (X.dx) is filled
+  // element_wise: a cell's sum goes to its element (on a side, element a), plus the ordinary part (X.dx)
   double Integrate (const MeshAccess & ma, FlatVector<double> ew) override
   {
     if (&ma != pc->ma.get()) throw Exception ("Integrate(cf * " + pc->name + "): mesh is not the mesh of the measure");
     LocalHeap lh(10000000, "cloud-integrate");
-    double sum = IntegrateCloud (*pc, *cf, lh);
+    double sum = IntegrateCloud (*pc, *cf, lh, ew);
     if (volume) sum += Integral(cf, Ordinary()).Integrate (ma, ew);
     return sum;
   }
@@ -566,7 +593,11 @@ void ExportExtended (py::module & m)
                                            nullptr, nullptr, nullptr, nullptr, nullptr);
       }
     bool proxies = false;
-    cf->TraverseTree ([&] (CoefficientFunction & node) { proxies = proxies || dynamic_cast<ProxyFunction*> (&node); });
+    cf->TraverseTree ([&] (CoefficientFunction & node)
+                      {
+                        RefuseFacetVectors (what + " on " + pc->name, node);
+                        proxies = proxies || dynamic_cast<ProxyFunction*> (&node);
+                      });
     if (proxies)
       throw Exception (what + ": wrap each trial/test function on its own (" + what + "(u) * "
                        + what + "(v), " + what + "(grad(u))), not an expression containing them");

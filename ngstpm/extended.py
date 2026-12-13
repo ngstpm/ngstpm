@@ -11,7 +11,9 @@ Measures (each calls require_valid() when it is created):
   X.dx     D_h (ordinary dx, bonus_intorder: X.dx(bonus_intorder=b)) plus X.dgap;
   X.dGamma the pieces Gamma_F, on the points and dl of gamma_quad; X.nu its normal;
   X.dS     the sides, on the points of side_quad; X.nS their normal (a to b), and
-           X.a(w), X.b(w), X.avg(w), X.jump(w) for the two elements of a side.
+           X.a(w), X.b(w), X.avg(w), X.jump(w) for the two elements of a side;
+  X.dF     the element boundaries of D_h without the facets of Gamma_h (one-sided).
+X.setup(fes) sets the coupling types of fes for static condensation.
 On X.dgap and X.dGamma the integration point is a point of the owning element K outside its
 reference triangle: trial functions, test functions and GridFunctions are K's
 polynomials evaluated there, x, y and any CF of them the physical gap point. This
@@ -92,7 +94,9 @@ class ExtendedElements:
                elements, -1 where there are fewer than two; the first two if more);
     sides      structured array, one row per side: vertex, point, d, a, b (elements), fa,
                fb (their facet indices); vertices whose two facets have the same owner,
-               and paths of zero length, have no side.
+               paths of zero length, and vertices with a number of facets of Gamma_h
+               other than two (reachable only with allow_folds=True: the guard FAILs
+               on them) have no side.
     """
 
     def __init__(self, p, order, geometry_order=None, pieces=1, allow_folds=False):
@@ -328,10 +332,16 @@ class ExtendedElements:
         """The sides: cf * X.dS is sum_S sum_j w_j cf(P_j) with the points and
         weights (with the length) of side_quad. Each side has two elements a, b
         (X.sides["a"], ["b"]); in a BilinearForm its special element carries the
-        dofs of both. Every trial/test function and GridFunction in cf must be
-        wrapped in X.a, X.b (or X.avg, X.jump): bare ones raise. x, y are the
-        point of the side; X.nS is its normal from a to b. Raises if check() is
-        FAIL, unless allow_folds=True."""
+        dofs of both. Every trial/test function, GridFunction and
+        specialcf.mesh_size in cf must be wrapped in X.a, X.b (or X.avg,
+        X.jump): bare ones raise; other element-dependent CFs, if any slip
+        through, are evaluated on element a. specialcf.normal and
+        specialcf.tangential raise. x, y are the point of the side; X.nS is its
+        normal from a to b. Vertices of Gamma_h whose two facets have the same
+        owner, paths of zero length, and vertices with a number of facets other
+        than two (only with allow_folds=True) have no side. Integrate(...,
+        element_wise=True) adds a side's value to the entry of element a.
+        Raises if check() is FAIL, unless allow_folds=True."""
         self.require_valid()
         return CloudDifferentialSymbol(self._side_cloud())
 

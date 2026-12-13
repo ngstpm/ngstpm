@@ -10,8 +10,8 @@ import math
 import numpy as np
 import pytest
 from ngsolve import (
-    CF, COUPLING_TYPE, VOL, BilinearForm, ElementId, FacetFESpace, GridFunction, Integrate, L2, LinearForm,
-    TaskManager, VectorL2, cos, dx, exp, grad, sin, sqrt, x, y,
+    CF, COUPLING_TYPE, H1, VOL, BilinearForm, ElementId, FacetFESpace, GridFunction, InnerProduct, Integrate, L2,
+    LinearForm, MatrixValued, TaskManager, VectorL2, cos, dx, exp, grad, sin, specialcf, sqrt, x, y,
 )
 
 from ngstpm import extended_elements, restrict, transfer_paths, unfitted_domain
@@ -484,3 +484,162 @@ def test_14_one_sum_of_all_measures_assembles_as_its_parts(flower):
     scale = max(abs(val) for val in A.values())
     print(f"one sum vs parts: {err:.1e} (largest entry {scale:.1e})")
     assert err <= 1e-15 * scale
+
+
+# ------------------------------------------------------------------ review ----
+def test_15_normal_and_tangential_raise_bare_and_wrapped(circle):
+    """specialcf.normal and specialcf.tangential have no meaning at the points of the clouds:
+    bare under every cloud measure, and inside X.a / X.b (also nested in a CF), they raise
+    instead of evaluating to the zero vector."""
+    mesh, Xs = circle
+    X = Xs[1]
+    n, t = specialcf.normal(2), specialcf.tangential(2)
+    gf = GridFunction(L2(mesh, order=1))
+    for measure in (X.dgap, X.dx, X.dGamma, X.dS):
+        with pytest.raises(Exception, match="specialcf.tangential is not defined"):
+            Integrate(t * t * measure, mesh)
+    with pytest.raises(Exception, match="specialcf.normal is not defined"):
+        Integrate(n * n * X.dS, mesh)
+    with pytest.raises(Exception, match="specialcf.normal is not defined"):
+        Integrate(InnerProduct(X.a(n), X.a(n)) * X.dS, mesh)
+    with pytest.raises(Exception, match="specialcf.tangential is not defined"):
+        Integrate(InnerProduct(X.b(t), X.b(t)) * X.dS, mesh)
+    with pytest.raises(Exception, match="specialcf.normal is not defined"):
+        X.avg(gf * n[0])
+
+
+def test_16_mesh_size_on_the_sides_must_be_wrapped(circle):
+    """Bare specialcf.mesh_size under X.dS raises (it silently took element a); X.a(h),
+    X.b(h), X.avg(h) are the sizes of a, b and their mean (reference: per-element h)."""
+    mesh, Xs = circle
+    X = Xs[1]
+    h = specialcf.mesh_size
+    V = L2(mesh, order=1)
+    u, v = V.TnT()
+    with pytest.raises(Exception, match="mesh_size under this measure must be wrapped"):
+        Integrate(h * X.dS, mesh)
+    a = BilinearForm(V)
+    with pytest.raises(Exception, match="mesh_size under this measure must be wrapped"):
+        a += h * X.a(u) * X.b(v) * X.dS
+    area = np.asarray(Integrate(CF(1) * dx, mesh, element_wise=True))
+    hK = np.asarray(Integrate(h * dx, mesh, element_wise=True)) / area
+    ln = np.array([X.side_quad(j)[3] for j in range(len(X.sides))])
+    ref = {w: ln @ hK[X.sides[w]] for w in ("a", "b")}
+    got = {"a": Integrate(X.a(h) * X.dS, mesh), "b": Integrate(X.b(h) * X.dS, mesh)}
+    avg = Integrate(X.avg(h) * X.dS, mesh)
+    print(f"mesh size on the sides: a {got['a'] - ref['a']:.1e}, b {got['b'] - ref['b']:.1e}, "
+          f"a - b {ref['a'] - ref['b']:.2e}")
+    assert abs(got["a"] - ref["a"]) < 1e-12 and abs(got["b"] - ref["b"]) < 1e-12
+    assert abs(avg - (ref["a"] + ref["b"]) / 2) < 1e-12 and abs(ref["a"] - ref["b"]) > 1e-6
+
+
+def test_17_element_wise_integrate_sums_to_the_scalar(circle):
+    """Integrate(..., element_wise=True) fills the cloud part: the vector sums to the scalar on
+    X.dgap, X.dx, X.dGamma, X.dS; a cell goes to its element (a side to element a)."""
+    mesh, Xs = circle
+    X = Xs[2]
+    cf = exp(x) * cos(y) + 2
+    for name in ("dgap", "dx", "dGamma", "dS"):
+        measure = getattr(X, name)
+        s = Integrate(cf * measure, mesh)
+        ew = np.asarray(Integrate(cf * measure, mesh, element_wise=True))
+        print(f"{name}: sum of element-wise {ew.sum():.15g}, scalar {s:.15g}, difference {ew.sum() - s:.1e}")
+        assert abs(ew.sum() - s) < 1e-12 * max(1.0, abs(s)) and abs(s) > 1e-3
+    ew = np.asarray(Integrate(CF(1) * X.dgap, mesh, element_wise=True))
+    ref = np.zeros(mesh.ne)
+    np.add.at(ref, X.owner, [X.gap_quad(i)[1].sum() for i in range(len(X.facet_nr))])
+    assert np.abs(ew - ref).max() < 1e-15 and np.abs(ref).max() > 1e-4
+    ew = np.asarray(Integrate(cf * X.dS, mesh, element_wise=True))
+    assert set(np.flatnonzero(ew).tolist()) == set(X.sides["a"].tolist())
+
+
+def test_18_compound_space_with_matrix_and_h1_fields_on_the_sides(circle):
+    """MatrixValued(L2) x VectorL2 x H1 x FacetFESpace (restricted to D_h; H1 dofs shared by
+    a and b): v^T A u of InnerProduct(X.a(grad(w)), X.nS) X.b(z) + InnerProduct(X.a(sigma) X.nS,
+    X.b(v)) on X.dS equals Integrate of the integrand with random GridFunctions; a and b
+    exchanged in the reference gives another value."""
+    mesh, Xs = circle
+    k = 2
+    X = Xs[k]
+    fes = restrict(MatrixValued(L2(mesh, order=k)), X.D_h) * restrict(VectorL2(mesh, order=k), X.D_h) \
+        * restrict(H1(mesh, order=k), X.D_h) * restrict(FacetFESpace(mesh, order=k), X.D_h)
+    (sigma, _, w, _), (_, v, z, _) = fes.TnT()
+
+    def form(a, b, sig, vv, gw, zz):
+        return InnerProduct(a(gw), X.nS) * b(zz) + InnerProduct(a(sig) * X.nS, b(vv))
+
+    A = BilinearForm(fes)
+    A += form(X.a, X.b, sigma, v, grad(w), z) * X.dS
+    A.Assemble()
+    rng = np.random.default_rng(3)
+    gu, gv = GridFunction(fes), GridFunction(fes)
+    gu.vec.FV().NumPy()[:] = rng.standard_normal(fes.ndof)
+    gv.vec.FV().NumPy()[:] = rng.standard_normal(fes.ndof)
+    Au = gu.vec.CreateVector()
+    Au.data = A.mat * gu.vec
+    vAu = gv.vec.InnerProduct(Au)
+    U, Vt = gu.components, gv.components
+    ref = Integrate(form(X.a, X.b, U[0], Vt[1], grad(U[2]), Vt[2]) * X.dS, mesh)
+    swapped = Integrate(form(X.b, X.a, U[0], Vt[1], grad(U[2]), Vt[2]) * X.dS, mesh)
+    rel, rel_swap = abs(vAu - ref) / abs(ref), abs(swapped - ref) / abs(ref)
+    print(f"compound sides: v^T A u = {vAu:.12g}, Integrate {ref:.12g}, relative {rel:.1e}; "
+          f"a, b exchanged off by {rel_swap:.2e}")
+    assert rel < 1e-11 and rel_swap > 1e-6
+
+
+def disk_inside():
+    """The disk {r < R} (D_h inside Gamma), h = 0.1, the real transfer_paths output."""
+    mesh = background_mesh(0.1)
+    phi = lambda X, Y: sqrt(X * X + Y * Y) - R
+    inner = unfitted_domain(mesh, phi)[0]
+    return mesh, transfer_paths(mesh, phi, inner)
+
+
+def circle_outside():
+    """The exterior of the circle (D_h outside Gamma), h = 0.1, closest-point paths."""
+    mesh = background_mesh(0.1)
+    return mesh, paths(mesh, unfitted_domain(mesh, level_set("circle", R))[0], "circle", "closest")
+
+
+@pytest.mark.parametrize("pieces", [1, 2])
+@pytest.mark.parametrize("domain", [circle_outside, disk_inside])
+def test_19_divergence_theorem_on_every_extended_element(domain, pieces):
+    """k = 2, F of degree 2, P0 test function v (one entry per element): the LinearForm of
+    div(F) v X.dx - (F.n) v X.dF - (F.X.nu) v X.dGamma - (F.X.nS)(X.a(v) - X.b(v)) X.dS
+    vanishes on every element of D_h (every quadrature exact); without the side term it
+    does not on the elements with a side."""
+    k = 2
+    mesh, p = domain()
+    X = extended_elements(p, order=k, pieces=pieces)
+    V = L2(mesh, order=0)
+    v = V.TestFunction()
+    F = CF((x * x - 0.5 * x * y + 0.3, 0.7 * y * y + x - 0.2 * x * y))
+    divF = 2 * x - 0.5 * y + 1.4 * y - 0.2 * x
+    n = specialcf.normal(2)
+    rest, side = LinearForm(V), LinearForm(V)
+    rest += divF * v * X.dx(bonus_intorder=k + 2) - (F * n) * v * X.dF(bonus_intorder=k + 2) \
+        - (F * X.nu) * v * X.dGamma
+    side += (F * X.nS) * X.jump(v) * X.dS
+    rest.Assemble()
+    side.Assemble()
+    r, s = rest.vec.FV().NumPy(), side.vec.FV().NumPy()
+    res = np.abs(r - s)
+    with_side = sorted(set(X.sides["a"].tolist()) | set(X.sides["b"].tolist()))
+    dofs = [V.GetDofNrs(ElementId(VOL, int(K)))[0] for K in with_side]
+    print(f"{domain.__name__} pieces={pieces}: {X.D_h.NumSet()} elements, residual max {res.max():.1e}, "
+          f"side term max {np.abs(s[dofs]).max():.2e}, guard {X.check().verdict}")
+    assert res.max() < 1e-12 and np.abs(s[dofs]).max() > 1e-4 and np.abs(r).max() > 1e-3
+
+
+def test_20_linear_form_refuses_a_test_function_of_another_space(circle):
+    """A LinearForm under a cloud measure with the test function of another space (other dof
+    count on the element) raises instead of evaluating with the form's element."""
+    mesh, Xs = circle
+    X = Xs[1]
+    V, W = L2(mesh, order=1), L2(mesh, order=2)
+    w = W.TestFunction()
+    for measure, cf in ((X.dgap, w), (X.dGamma, w), (X.dS, X.a(w))):
+        lf = LinearForm(V)
+        lf += cf * measure
+        with pytest.raises(Exception, match="test function of another space than the form's"):
+            lf.Assemble()
