@@ -182,7 +182,7 @@ def patch_solution(k):
         + c3 * (0.3 * X ** 3 - 0.2 * X * Y * Y + 0.1 * Y ** 3)
     Q = lambda X, Y: CF((-(0.7 + c2 * (X - 0.3 * Y) + c3 * (0.9 * X * X - 0.2 * Y * Y)),
                          -(-0.4 + c2 * (-0.3 * X + 0.4 * Y) + c3 * (-0.4 * X * Y + 0.3 * Y * Y))))
-    F = -(c2 * 1.4 + c3 * (1.4 * x + 0.6 * y)) + 0 * x
+    F = -(c2 * 1.4 + c3 * (1.4 * x + 0.6 * y))
     return U(x, y), Q, F
 
 
@@ -369,3 +369,35 @@ def test_10_a_folded_mesh_raises_unless_allowed(monkeypatch, capsys):
     comps, inner = pn.solve(mesh, 1, F, U, Q, phi, neumann="extended", allow_folds=True)
     out = capsys.readouterr().out
     assert "FAIL: fold" in out and np.isfinite(comps[1].vec.FV().NumPy()).all()
+
+
+@pytest.mark.parametrize("data", ["gN", "f"])
+def test_11_zero_data(data):
+    """Circle, h = 0.2, k = 2, f = 1, g = 0, gN = 0 (data "gN") or f = 0, g = u, gN = q (data
+    "f"): the integrands that are identically 0 (gN on X.dGamma, f on X.dx) have no test
+    function and contribute nothing; the solution is that of the zero written as a symbolic
+    zero (x - x, which NGSolve does not simplify): relative max-norm difference <= 1e-13."""
+    mesh, phi = background_mesh(0.2), level_set("circle", R)
+    Q = lambda X, Y: CF((-pi * cos(pi * X) * cos(pi * Y), pi * sin(pi * X) * sin(pi * Y)))
+    if data == "gN":
+        cases = [(CF(1), CF(0), lambda X, Y: CF((0, 0))), (CF(1), CF(0), lambda X, Y: CF((x - x, y - y)))]
+    else:
+        cases = [(CF(0), uex, Q), (x - x, uex, Q)]
+    vecs = []
+    for f, g, gN in cases:
+        comps, _ = pn.solve(mesh, 2, f, g, gN, phi, neumann="extended")
+        vecs.append(np.concatenate([c.vec.FV().NumPy() for c in comps]))
+    d = np.abs(vecs[0] - vecs[1]).max() / np.abs(vecs[1]).max()
+    print(f"zero {data}: relative difference {d:.1e}")
+    assert d <= 1e-13
+
+
+def test_12_a_nonzero_integrand_without_test_function_raises():
+    """Circle, h = 0.2, k = 1: a LinearForm integrand that is not identically 0 but has no
+    test function (x * X.dGamma, x * X.dgap, x * X.dx) still raises."""
+    X, fes, _ = extended_problem(background_mesh(0.2), "circle", 1)
+    for dX in (X.dGamma, X.dgap, X.dx):
+        lf = LinearForm(fes)
+        with pytest.raises(Exception, match="no test function"):
+            lf += x * dX
+            lf.Assemble()

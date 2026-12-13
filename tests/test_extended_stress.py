@@ -30,7 +30,6 @@ from test_extended_geometry import deep, level_set  # noqa: E402
 
 R = 0.6
 SMOOTH = CF((sin(pi * x) * cos(pi * y), cos(pi * x) * sin(pi * y)))
-ZERO = CF((x - x, y - y))          # added to f: a load that is identically 0 is refused by X.dx
 
 
 def l2(mesh, D, a):
@@ -40,7 +39,7 @@ def l2(mesh, D, a):
 def elasticity(mesh, k, u, phi, lam=1.0, mu=1.0, **kw):
     """en.solve; returns {field: (|exact - discrete|, |exact|)} in L2(D_h), the solution, D."""
     sigma, gamma, f = manufactured(u, lam, mu)
-    sol, D = en.solve(mesh, k, lam, mu, f + ZERO, u, at(sigma), phi, **kw)
+    sol, D = en.solve(mesh, k, lam, mu, f, u, at(sigma), phi, **kw)
     e = {nm: (l2(mesh, D, ex - h), l2(mesh, D, ex)) for nm, ex, h in
          (("sigma", sigma, sol[0]), ("u", u, sol[1]), ("gamma", gamma, sol[2]))}
     return e, sol, D
@@ -50,7 +49,7 @@ def stokes(mesh, k, u, p, phi, **kw):
     """sn.solve; as elasticity, with the pressure p_h = -tr(sigma_h)/2 (raw: the traction
     fixes its level)."""
     sigma, gamma, f = st.manufactured(u, p, 1.0)
-    sol, p_h, D = sn.solve(mesh, k, 1.0, f + ZERO, u, at(sigma), phi, **kw)
+    sol, p_h, D = sn.solve(mesh, k, 1.0, f, u, at(sigma), phi, **kw)
     e = {nm: (l2(mesh, D, ex - h), l2(mesh, D, ex)) for nm, ex, h in
          (("sigma", sigma, sol[0]), ("p", p, p_h), ("u", u, sol[1]), ("gamma", gamma, sol[2]))}
     return e, sol, D
@@ -343,13 +342,13 @@ def test_8_trace_errors_off_gamma_h(problem):
     if problem == "elasticity":
         u = patch_elasticity(2)
         sigma, gamma, f = manufactured(u, 1.0, 1.0)
-        sol, D = en.solve(mesh, 2, 1.0, 1.0, f + ZERO, u, at(sigma), phi, neumann="extended")
+        sol, D = en.solve(mesh, 2, 1.0, 1.0, f, u, at(sigma), phi, neumann="extended")
         e = errors(mesh, sol, u, sigma, gamma, D, ~boundary_facets(mesh, D)[0])
         trace = e[3:5]
     else:
         u, p = patch_stokes(2)
         sigma, gamma, f = st.manufactured(u, p, 1.0)
-        sol, p_h, D = sn.solve(mesh, 2, 1.0, f + ZERO, u, at(sigma), phi, neumann="extended")
+        sol, p_h, D = sn.solve(mesh, 2, 1.0, f, u, at(sigma), phi, neumann="extended")
         e = st.errors(mesh, sol, p_h, u, p, sigma, gamma, D, ~boundary_facets(mesh, D)[0])
         trace = e[4:5]
     print(f"{problem}: errors " + ", ".join(f"{v:.1e}" for v in e))
@@ -365,3 +364,26 @@ def test_9_study_runs_the_extended_closure(problem):
     e = rows_[0][0]
     print(f"{problem}: " + ", ".join(f"{v:.2e}" for v in e))
     assert len(rows_) == 1 and np.isfinite(e).all() and max(e) < 0.5
+
+
+@pytest.mark.parametrize("problem", ["elasticity", "stokes"])
+def test_10_zero_traction(problem):
+    """Circle, h = 0.2, k = 2, traction-free hole (gN = 0, the integrands on Gamma_F are
+    identically 0 and have no test function: they contribute nothing) gives the solution of
+    gN written as a symbolic zero (x - x, which NGSolve does not simplify): relative max-norm
+    difference <= 1e-13."""
+    mesh, phi = background_mesh(0.2), level_set("circle", R)
+    zero = lambda X, Y: CF((0, 0, 0, 0), dims=(2, 2))
+    symbolic = lambda X, Y: CF((x - x, x - x, y - y, y - y), dims=(2, 2))
+    vecs = []
+    for gN in (zero, symbolic):
+        if problem == "elasticity":
+            _, _, f = manufactured(SMOOTH, 1.0, 1.0)
+            sol, _ = en.solve(mesh, 2, 1.0, 1.0, f, SMOOTH, gN, phi, neumann="extended")
+        else:
+            _, _, f = st.manufactured(st.U, st.P, 1.0)
+            sol, _, _ = sn.solve(mesh, 2, 1.0, f, st.U, gN, phi, neumann="extended")
+        vecs.append(sol[1].gfu.vec.FV().NumPy().copy())
+    d = np.abs(vecs[0] - vecs[1]).max() / np.abs(vecs[1]).max()
+    print(f"{problem}: relative difference {d:.1e}")
+    assert d <= 1e-13
