@@ -3,8 +3,8 @@
 import itertools
 
 import numpy as np
-from ngsolve import (CF, Discontinuous, ElementId, FacetFESpace, Grad, GridFunction, Id, IfPos, InnerProduct,
-                     L2, OuterProduct, Parameter, VOL, specialcf, sqrt, x, y, z)
+from ngsolve import (CF, EDGE, H1, VERTEX, Discontinuous, ElementId, FacetFESpace, Grad, GridFunction, Id, IfPos,
+                     InnerProduct, L2, NodeId, OuterProduct, Parameter, VOL, specialcf, sqrt, x, y, z)
 
 from ._ngstpm import SideEval
 from .geometry import boundary_facets, facet_set, whole_mesh
@@ -58,7 +58,7 @@ class TransferPath:
 
 
 def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, tol=1e-12, maxit=50,
-                   check=True):
+                   check=True, representation="fit"):
     """The TransferPath of the element set D (one side) to Gamma.
 
     geo: a level set phi (callable of the coordinate CFs, Gamma = {phi = 0}),
@@ -93,13 +93,24 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
     of a target to Gamma, over the faces of Gamma_h, in units of the size of the
     element. A RuntimeError is raised if it exceeds CHECK (check=True), or the
     number given as check; check=False only stores it.
+    representation: "fit" (default), the elementwise fields above; "trace"
+    (prototype; 2D, kinds "closest" and "quasi-normal"), the continuous fields
+    of _trace_paths: target = x + d with d the trace on Gamma_h of an H1 field
+    of degree order interpolating the pointwise paths at the Gauss-Lobatto
+    nodes of each facet (each vertex evaluated once), sigma = d / ell, the unit
+    direction of d, ell = d . sigma, signed by the interpolated pointwise
+    direction; extended_elements(p, k, geometry_order=order) has X_F = target.
     """
+    if representation not in ("fit", "trace"):
+        raise ValueError(f"representation {representation!r}: use 'fit' or 'trace'")
     D = whole_mesh(mesh) if D is None else D
     facets = boundary_facets(mesh, D)[0] if facets is None else facet_set(mesh, facets)
     kinds = getattr(geo, "kinds", LEVEL_SET_KINDS)
     kind = kinds[0] if kind is None else kind
     if kind not in kinds:
         raise ValueError(f"kind {kind!r} not supported by this geometry; supported: {kinds}")
+    if representation == "trace":
+        return _trace_transfer_paths(mesh, geo, D, facets, kind, order, tol, maxit, check)
     residual = None
     if kind == "closest":
         ell, sigma, grad_d = _closest_point_paths(mesh, geo, D, order, facets=facets)
@@ -120,6 +131,109 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
     target = SideEval(side(CF((x, y, z)[:mesh.dim])) + ell * sigma, None, mesh, D, path_end=True)
     nbar = sigma if kind == "closest" else normal(geo, *target).Compile()   # target once per point, not per use
     return TransferPath(mesh, D, facets, geo, kind, ell, sigma, target, nbar, grad_d, residual)
+
+
+def _trace_transfer_paths(mesh, geo, D, facets, kind, order, tol, maxit, check):
+    """transfer_paths(..., representation="trace"): see _trace_paths."""
+    if mesh.dim != 2:
+        raise NotImplementedError("transfer_paths: representation='trace' is 2D only")
+    if kind not in ("closest", "quasi-normal"):
+        raise NotImplementedError(f"transfer_paths: representation='trace' supports the kinds 'closest' and "
+                                  f"'quasi-normal', not {kind!r}")
+    ray = None if kind == "closest" else _Ray(mesh, geo, tol, maxit)
+    gfs, hmax = _trace_paths(mesh, geo if ray is None else ray, D, facets, order, batch=ray is None)
+    d, s = CF(tuple(gfs[:2])), CF(tuple(gfs[2:]))
+    length = sqrt(InnerProduct(d, d))
+    sign = IfPos(InnerProduct(d, s), 1.0, -1.0)            # the convention of ell: that of the pointwise paths
+    # the direction of d; where d vanishes (to rounding) the interpolated pointwise direction
+    sigma = IfPos(length - 1e-10 * hmax, sign / _floor(length, 1e-300) * d, s / _floor(sqrt(InnerProduct(s, s))))
+    ell = InnerProduct(d, sigma)
+    grad_d = CF(tuple(Grad(g) for g in gfs[:2]), dims=(2, 2)) * (Id(2) - OuterProduct(*[specialcf.normal(2)] * 2))
+    residual = None
+    if ray is not None:
+        residual = _target_residual(mesh, ray, D, facets, ell, sigma, order)
+        limit = CHECK if check is True else check
+        if limit is not False and limit is not None and residual > limit:
+            raise RuntimeError(f"transfer_paths: the targets are off Gamma by {residual:.1e} element sizes "
+                               f"(allowed: {limit:.1e}); refine the mesh, raise order or pass check=False")
+    side = lambda cf: SideEval(cf, None, mesh, D)
+    ell, sigma, grad_d = side(ell), side(sigma), side(grad_d)
+    target = SideEval(side(CF((x, y))) + side(d), None, mesh, D, path_end=True)
+    nbar = sigma if kind == "closest" else normal(geo, *target).Compile()
+    p = TransferPath(mesh, D, facets, geo, kind, ell, sigma, target, nbar, grad_d, residual)
+    p._trace = gfs                      # d_x, d_y, s_x, s_y (diagnostics)
+    return p
+
+
+def _trace_paths(mesh, geo, inner, facets, order, batch):
+    """The pointwise paths of the facets of Gamma_h as continuous piecewise
+    polynomials of degree m = order on Gamma_h (2D): four GridFunctions of
+    H1(mesh, order=m), d = xbar - x and the pointwise sigma, whose traces on
+    each facet F interpolate the paths at the m + 1 Gauss-Lobatto nodes of F.
+    Only the vertex and edge dofs of Gamma_h are set, the rest is zero.
+
+    The paths are evaluated as in ExtendedElements._build_maps (one group per
+    facet, in increasing facet number: its two vertices and its interior nodes;
+    a vertex keeps its first evaluation; batch: one geo.closest call for all
+    groups), so d coincides with its X_F - x. The H1 basis is hierarchical:
+    the vertex dofs are the vertex values (the vertex functions are the
+    barycentric coordinates, linear on F); the m - 1 edge dofs of F solve the
+    interpolation at the interior nodes, the edge shape functions evaluated
+    through the owner of F (those of other edges vanish on F). On the line of
+    F the owner's polynomial is the edge polynomial, also beyond the ends.
+    Returns the GridFunctions and the largest facet length."""
+    from .extended import _lobatto01
+    V = H1(mesh, order=order)
+    verts = np.array([v.point for v in mesh.vertices])[:, :2]
+    fs = [(f.nr, [v.nr for v in f.vertices], [e.nr for e in f.elements if inner[e.nr]][0])
+          for f in mesh.facets if facets[f.nr]]
+    lob = _lobatto01(order)[1:-1]
+    groups = [np.vstack([verts[ab], np.outer(1 - lob, verts[ab[0]]) + np.outer(lob, verts[ab[1]])]) for _, ab, _ in fs]
+    if batch:                           # explicit geometry: one call for all points
+        P, N = (np.asarray(a, dtype=float)[:, :2] for a in geo.closest(np.vstack(groups)))
+        cut = np.cumsum([len(g) for g in groups])[:-1]
+        out = list(zip(np.split(P, cut), np.split(N, cut)))
+    else:                               # the ray's tolerance is relative to the size of the group: one facet
+        out = [geo.closest(X) for X in groups]
+    vals = np.zeros((V.ndof, 4))
+    inner_vals = []
+    for (_, ab, _), (P, N), X in zip(fs, out, groups):
+        rows = np.column_stack((P - X, N))
+        for j, v in enumerate(ab):
+            dof = V.GetDofNrs(NodeId(VERTEX, v))[0]
+            if not vals[dof].any():     # first evaluation (a path data row is never all zero: |N| = 1)
+                vals[dof] = rows[j]
+        inner_vals.append(rows[2:])
+    mips, trafos = [], []               # the interior nodes, on the owner of each facet (kept: mips refer to it)
+    for (_, ab, K), X in zip(fs, groups):
+        trafo = mesh.GetTrafo(ElementId(VOL, K))
+        trafos.append(trafo)
+        p0, *pi = (np.array(trafo(*xi).point)[:2] for xi in ([0, 0], [1, 0], [0, 1]))
+        M = np.column_stack([q - p0 for q in pi])
+        mips.append([trafo(*np.linalg.solve(M, Xi - p0)) for Xi in X[2:]])
+    g = GridFunction(V)
+    at = lambda: np.array([[g(mp) for mp in m] for m in mips])           # (facets, m - 1)
+    linear = []
+    for c in range(4):
+        g.vec.FV().NumPy()[:] = vals[:, c]
+        linear.append(at())
+    edofs = [list(V.GetDofNrs(NodeId(EDGE, nr))) for nr, _, _ in fs]
+    B = []
+    for j in range(order - 1):          # edge function j of every facet at once
+        g.vec[:] = 0
+        for e in edofs:
+            g.vec[e[j]] = 1.0
+        B.append(at())
+    B = np.stack(B, axis=-1) if B else np.zeros((len(fs), 0, 0))         # (facets, m - 1, m - 1)
+    for i, e in enumerate(edofs):
+        if e:
+            rhs = inner_vals[i] - np.column_stack([lc[i] for lc in linear])
+            vals[e] = np.linalg.solve(B[i], rhs)
+    gfs = [GridFunction(V) for _ in range(4)]
+    for c, gf in enumerate(gfs):
+        gf.vec.FV().NumPy()[:] = vals[:, c]
+    hmax = max(np.linalg.norm(verts[ab[1]] - verts[ab[0]]) for _, ab, _ in fs)
+    return gfs, hmax
 
 
 class _Ray:
