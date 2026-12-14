@@ -93,9 +93,13 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
     of a target to Gamma, over the faces of Gamma_h, in units of the size of the
     element. A RuntimeError is raised if it exceeds CHECK (check=True), or the
     number given as check; check=False only stores it.
-    representation: "fit" (default), the elementwise fields above; "trace"
-    (prototype; 2D, kinds "closest" and "quasi-normal"), the continuous fields
-    of _trace_paths: target = x + d with d the trace on Gamma_h of an H1 field
+    representation: the space the paths are represented in. "fit" (default): a
+    discontinuous space, the elementwise fields above (smooth over folds of the
+    pointwise paths, double-valued at the vertices of Gamma_h). "trace" (2D,
+    kinds "closest" and "quasi-normal"): a continuous space, the fields of
+    _trace_paths (single-valued at the vertices, equal to the geometry of
+    extended_elements; plain polynomial extrapolation beyond the facet ends):
+    target = x + d with d the trace on Gamma_h of an H1 field
     of degree order interpolating the pointwise paths at the Gauss-Lobatto
     nodes of each facet (each vertex evaluated once), sigma = d / ell, the unit
     direction of d, ell = d . sigma, signed by the interpolated pointwise
