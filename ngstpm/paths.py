@@ -58,7 +58,7 @@ class TransferPath:
 
 
 def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, tol=1e-12, maxit=50,
-                   check=True, representation="fit"):
+                   check=True, continuous=False):
     """The TransferPath of the element set D (one side) to Gamma.
 
     geo: a level set phi (callable of the coordinate CFs, Gamma = {phi = 0}),
@@ -93,9 +93,9 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
     of a target to Gamma, over the faces of Gamma_h, in units of the size of the
     element. A RuntimeError is raised if it exceeds CHECK (check=True), or the
     number given as check; check=False only stores it.
-    representation: the space the paths are represented in. "fit" (default): a
+    continuous: the space the paths are represented in. False (default): a
     discontinuous space, the elementwise fields above (smooth over folds of the
-    pointwise paths, double-valued at the vertices of Gamma_h). "trace" (2D,
+    pointwise paths, double-valued at the vertices of Gamma_h). True (2D,
     kinds "closest" and "quasi-normal"): a continuous space, the fields of
     _trace_paths (single-valued at the vertices, equal to the geometry of
     extended_elements; plain polynomial extrapolation beyond the facet ends):
@@ -105,15 +105,13 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
     direction of d, ell = d . sigma, signed by the interpolated pointwise
     direction; extended_elements(p, k, geometry_order=order) has X_F = target.
     """
-    if representation not in ("fit", "trace"):
-        raise ValueError(f"representation {representation!r}: use 'fit' or 'trace'")
     D = whole_mesh(mesh) if D is None else D
     facets = boundary_facets(mesh, D)[0] if facets is None else facet_set(mesh, facets)
     kinds = getattr(geo, "kinds", LEVEL_SET_KINDS)
     kind = kinds[0] if kind is None else kind
     if kind not in kinds:
         raise ValueError(f"kind {kind!r} not supported by this geometry; supported: {kinds}")
-    if representation == "trace":
+    if continuous:
         return _trace_transfer_paths(mesh, geo, D, facets, kind, order, tol, maxit, check)
     residual = None
     if kind == "closest":
@@ -138,11 +136,11 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
 
 
 def _trace_transfer_paths(mesh, geo, D, facets, kind, order, tol, maxit, check):
-    """transfer_paths(..., representation="trace"): see _trace_paths."""
+    """transfer_paths(..., continuous=True): see _trace_paths."""
     if mesh.dim != 2:
-        raise NotImplementedError("transfer_paths: representation='trace' is 2D only")
+        raise NotImplementedError("transfer_paths: continuous=True is 2D only")
     if kind not in ("closest", "quasi-normal"):
-        raise NotImplementedError(f"transfer_paths: representation='trace' supports the kinds 'closest' and "
+        raise NotImplementedError(f"transfer_paths: continuous=True supports the kinds 'closest' and "
                                   f"'quasi-normal', not {kind!r}")
     ray = None if kind == "closest" else _Ray(mesh, geo, tol, maxit)
     gfs, hmax = _trace_paths(mesh, geo if ray is None else ray, D, facets, order, batch=ray is None)

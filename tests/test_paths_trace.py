@@ -1,5 +1,5 @@
-"""transfer_paths(..., representation="trace"): the paths as continuous piecewise
-polynomials on Gamma_h (2D prototype; the default "fit" is unchanged)."""
+"""transfer_paths(..., continuous=True): the paths as continuous piecewise
+polynomials on Gamma_h (2D; the default, continuous=False, is unchanged)."""
 
 import sys
 from pathlib import Path
@@ -49,7 +49,7 @@ def test_interpolation_property(kind, a):
     each vertex of Gamma_h from both elements there (h = 0.1, m = 6)."""
     mesh = background_mesh(0.1)
     geo, D = hole(kind, a, mesh)
-    p = transfer_paths(mesh, geo, D, kind=kind, order=6, representation="trace")
+    p = transfer_paths(mesh, geo, D, kind=kind, order=6, continuous=True)
     X = extended_elements(p, order=3, geometry_order=6)         # its pointwise paths, the same nodes
     d, s = CF(tuple(p._trace[:2])), CF(tuple(p._trace[2:]))
     V = np.array([v.point for v in mesh.vertices])[:, :2]
@@ -79,18 +79,18 @@ def test_region_integral_is_the_gap(kind, a):
     facet rule: up to 2e-6 on the flower, its quadrature error)."""
     mesh = background_mesh(0.1)
     geo, D = hole(kind, a, mesh)
-    p = transfer_paths(mesh, geo, D, kind=kind, order=6, representation="trace")
+    p = transfer_paths(mesh, geo, D, kind=kind, order=6, continuous=True)
     X = extended_elements(p, order=3, geometry_order=6)
     area = Integrate(CF(1).RegionIntegral(p) * boundary_ds(mesh, D, bonus_intorder=16), mesh)
     assert abs(area - Integrate(CF(1) * X.dgap, mesh)) < 1e-13
 
 
 @pytest.mark.parametrize("kind", ["closest", "quasi-normal"])
-def test_default_is_fit(kind):
-    """The default representation is "fit", bitwise."""
+def test_default_is_discontinuous(kind):
+    """The default is continuous=False, bitwise."""
     mesh = background_mesh(0.3)
     geo, D = hole(kind, 0.12, mesh)
-    p, q = (transfer_paths(mesh, geo, D, kind=kind, **kw) for kw in ({}, {"representation": "fit"}))
+    p, q = (transfer_paths(mesh, geo, D, kind=kind, **kw) for kw in ({}, {"continuous": False}))
     for K, (va, vb) in gamma_h(p):
         V = np.array([mesh.vertices[v].point for v in (va, vb)])
         P = np.outer((0.0, 0.3, 1.0), V[0]) + np.outer((1.0, 0.7, 0.0), V[1])
@@ -105,11 +105,9 @@ def test_unsupported_raise():
     phi = lambda X, Y: sqrt(X * X + Y * Y) - 1
     D = unfitted_domain(mesh, phi)[0]
     for kind in ("vertical", "facet-normal"):
-        with pytest.raises(NotImplementedError, match="trace"):
-            transfer_paths(mesh, phi, D, kind=kind, representation="trace")
-    with pytest.raises(ValueError, match="representation"):
-        transfer_paths(mesh, phi, D, representation="nodal")
+        with pytest.raises(NotImplementedError, match="continuous"):
+            transfer_paths(mesh, phi, D, kind=kind, continuous=True)
     mesh3 = background_mesh_3d(0.5)
     sphere = lambda X, Y, Z: sqrt(X * X + Y * Y + Z * Z) - 1
     with pytest.raises(NotImplementedError, match="2D"):
-        transfer_paths(mesh3, sphere, unfitted_domain(mesh3, sphere)[0], representation="trace")
+        transfer_paths(mesh3, sphere, unfitted_domain(mesh3, sphere)[0], continuous=True)
