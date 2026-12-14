@@ -47,17 +47,25 @@ def _ds(self, side, bonus_intorder=0):
 
 _previous_iadd = BilinearForm.__iadd__
 
+# Integral types that BilinearForm += splits off -> function(bf, integral) adding one.
+# Other modules register theirs (ngstpm/extended.py); the remaining parts go to NGSolve.
+SPLIT = {InterfaceIntegral: _AddInterfaceIntegral}
+
+
+def _split_off(p):
+    return next((add_ for kind, add_ in SPLIT.items() if isinstance(p, kind)), None)
+
 
 def _iadd(self, other):
     if isinstance(other, SumOfIntegrals):
         parts = [other[i] for i in range(len(other))]
-        ifc = [p for p in parts if isinstance(p, InterfaceIntegral)]
-        if ifc:
-            rest = [p.coef * p.symbol for p in parts if not isinstance(p, InterfaceIntegral)]
+        custom = [p for p in parts if _split_off(p)]
+        if custom:
+            rest = [p.coef * p.symbol for p in parts if not _split_off(p)]
             if rest:
                 _previous_iadd(self, reduce(add, rest))
-            for p in ifc:
-                _AddInterfaceIntegral(self, p)
+            for p in custom:
+                _split_off(p)(self, p)
             return self
     return _previous_iadd(self, other)
 

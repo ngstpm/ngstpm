@@ -4,6 +4,7 @@
 #include "interface.hpp"
 #include "ifcmeasure.hpp"
 #include "ifclinear.hpp"
+#include "extended.hpp"
 using namespace ngcomp;
 
 PYBIND11_MODULE(_ngstpm, m)
@@ -12,4 +13,5 @@ PYBIND11_MODULE(_ngstpm, m)
   ExportInterface (m);
   ExportIfcMeasure (m);
   ExportIfcLinear (m);
+  ExportExtended (m);
 }

@@ -162,11 +162,11 @@ def manufactured(u, p, mu):
     return sigma, gamma, f
 
 
-def errors(mesh, sol, p_h, u, p, sigma, gamma, D=None):
+def errors(mesh, sol, p_h, u, p, sigma, gamma, D=None, facets=None):
     """|sigma - sigma_h|, |p - p_h|, |u - u_h|, |gamma - gamma_h|, |P_M u - uhat|_h,
-    |u - u*|, |div u_h| (broken), on the elements of D."""
+    |u - u*|, |div u_h| (broken), on the elements of D; facets: as in elasticity.errors."""
     import elasticity
-    e = elasticity.errors(mesh, sol, u, sigma, gamma, D)
+    e = elasticity.errors(mesh, sol, u, sigma, gamma, D, facets)
     dV = dx(definedonelements=D, bonus_intorder=4)
     ep = sqrt(Integrate((p_h - p) ** 2 * dV, mesh))
     div = sqrt(Integrate(div_h(sol[1]) ** 2 * dV, mesh))
