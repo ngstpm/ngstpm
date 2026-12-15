@@ -140,20 +140,27 @@ def _free(fes, tops, offsets, ranges, free):
     return free
 
 
-def solve(meshes, order, lamS, muS, fF, fS, g, gS, uF, gNF, eta, gNS, alpha=ALPHA, beta=0.0, tau=1.0,
-          muF=MU_F, transfer=True):
-    """meshes: (mesh,) (fitted, materials "fluid", "solid") or (mesh_F, mesh_S) (interpolating).
-    g(X, Y): kinematic data at xbar; gS(X, Y): the stress jump sigma_S - sigma_F at xbar (2x2,
-    meridian), g_nu = gS(xbar) n_S; uF, eta: Dirichlet data on inlet, ends; gNF, gNS: tractions
-    on outlet, outer. Returns the fluid and solid components (9 each, axisymmetric_elasticity.spaces)
-    and their element sets (None: the whole mesh)."""
+def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, beta=0.0, tau=1.0, muF=MU_F,
+             transfer=True, dirF="inlet", neuF="outlet", dirS="ends", neuS="outer", fixF=None):
+    """The forms of the module docstring. meshes: (mesh,) (fitted, materials "fluid", "solid") or
+    (mesh_F, mesh_S) (interpolating). g(X, Y): kinematic data at xbar; gS(X, Y): the stress jump
+    sigma_S - sigma_F at xbar (2x2, meridian; None: g_nu = 0), g_nu = gS(xbar) n_S; dirF, dirS:
+    the Dirichlet boundaries of uhat_F, etahat (the fluid axis is added, inert); gNF, gNS: the
+    tractions (None: 0) on neuF, neuS; fixF {boundary: c}: component c of uhat_F prescribed there
+    (its flux row is not free; component_bc.py), e.g. u_r on an inlet loaded by a normal traction.
+    Returns a SimpleNamespace: fes, lhs (condensed), rhs, trial, test, DF, DS, mF, mS, sizes (fluid
+    dof block), free, gfu, and kin = (the solid term T(etahat) mu_S r of the kinematic row, its
+    measure): with alpha_S it is the history operator K_2 of fsi_transient.py."""
+    from types import SimpleNamespace
+    from component_bc import component_dofs
     n = specialcf.normal(2)
     bonus = max(6, 2 * order)
+    dirF = "|".join(b for b in (dirF, "axis") if b)
     if len(meshes) == 1:
         mesh = mF = mS = meshes[0]
         DF = BitArray([el.mat == "fluid" for el in mesh.Elements(VOL)])
         DS = ~DF
-        (fesF, topF), (fesS, topS) = spaces(mesh, order, "inlet|axis", DF), spaces(mesh, order, "ends", DS)
+        (fesF, topF), (fesS, topS) = spaces(mesh, order, dirF, DF), spaces(mesh, order, dirS, DS)
         fes = fesF * fesS
         lhs, rhs = BilinearForm(fes, condense=True), LinearForm(fes)
     else:
@@ -163,19 +170,20 @@ def solve(meshes, order, lamS, muS, fF, fS, g, gS, uF, gNF, eta, gNS, alpha=ALPH
                   for m in meshes)
         I = pair(pF, pS)                                              # side 1: fluid, side 2: solid
         dF, dS = (I.ds(side=i, bonus_intorder=bonus) for i in (1, 2))
-        (fesF, topF), (fesS, topS) = spaces(mF, order, "inlet|axis"), spaces(mS, order, "ends")
+        (fesF, topF), (fesS, topS) = spaces(mF, order, dirF), spaces(mS, order, dirS)
         fes = I.Space(fesF, fesS)
         lhs, rhs = I.BilinearForm(fes, condense=True), I.LinearForm(fes)
     trial, test = fes.TnT()
     F, S = (trial[:9], test[:9]), (trial[9:], test[9:])
-    for (tr, te), lam, mu, f, D, b, m, neu, gN in ((F, INF, muF, fF, DF, 0.0, mF, "outlet", gNF),
-                                                 (S, lamS, muS, fS, DS, beta, mS, "outer", gNS)):
+    for (tr, te), lam, mu, f, D, b, m, neu, gN in ((F, INF, muF, fF, DF, 0.0, mF, neuF, gNF),
+                                                 (S, lamS, muS, fS, DS, beta, mS, neuS, gNS)):
         sigmahat_n = rows(lhs, rhs, tr, te, lam, mu, f, tau, b, D)
         onsigma = GridFunction(FacetFESpace(m, order=0))
         onsigma.Set(1, definedon=m.Boundaries("sigma"))
         lhs += (1 - onsigma) * sigmahat_n * te[5] * R * dx(element_boundary=True, definedonelements=D,
                                                             bonus_intorder=2)
-        rhs += gN * te[5] * R * ds(neu, skeleton=True, bonus_intorder=2)
+        if gN is not None:
+            rhs += gN * te[5] * R * ds(neu, skeleton=True, bonus_intorder=2)
     (sPF, wF, _, u, gamF, uhat, _, _, sF), (sPS, wS, _, eta_, gamS, etahat, _, _, sS) = F[0], S[0]
     muhF, muhS = F[1][5], S[1][5]
 
@@ -183,9 +191,9 @@ def solve(meshes, order, lamS, muS, fF, fS, g, gS, uF, gNF, eta, gNS, alpha=ALPH
         bF, bS = (boundary_ds(mesh, D, bonus_intorder=bonus) for D in (DF, DS))
         lhs += (stress(sPF, wF) * n - tau * muF * (u - uhat)) * muhF * R * bF
         lhs += (stress(sPS, wS) * n - tau * muS * (eta_ - etahat)) * muhF * R * bS
-        rhs += -gS(x, y) * n * muhF * R * bF                         # g_nu = (sigma_S - sigma_F) n_S, n_S = -n_F
-        lhs += (uhat - alpha * etahat) * muhS * R * bS
-        rhs += g(x, y) * muhS * R * bS
+        if gS is not None:                                            # g_nu = (sigma_S - sigma_F) n_S, n_S = -n_F
+            rhs += -gS(x, y) * n * muhF * R * bF
+        ubF, ubS, dK, xbar = uhat, etahat, bS, (x, y)
     else:
         # Gamma_h^F, traction: sigma_F n_F + sigma_S n_S = g_nu at xbar, nubar = n_F = -n_S
         xbar, nubar = pF.target, pF.target_normal
@@ -193,26 +201,43 @@ def solve(meshes, order, lamS, muS, fF, fS, g, gS, uF, gNF, eta, gNS, alpha=ALPH
         tF = ev(sPF) * nubar - tau * muF * (u - uhat)
         tS = -ev(sPS) * nubar - tau * muS * (eta_.Extrapolate() - etahat.Extrapolate())
         lhs += (tF + tS) * muhF * R * dF
-        rhs += -gS(*xbar) * nubar * muhF * R * dF
+        if gS is not None:
+            rhs += -gS(*xbar) * nubar * muhF * R * dF
         # Gamma_h^S, kinematic: u_F - alpha_S eta = g at xbar
         if transfer:
             ubF = uhat.Transfer(pF, gradient=compliance(stress(sPF, wF), sF, INF, muF)[0] + skew(gamF))
             ubS = etahat.Transfer(pS, gradient=compliance(stress(sPS, wS), sS, lamS, muS)[0] + skew(gamS))
         else:
             ubF, ubS = uhat.Extrapolate(), etahat.Extrapolate()
-        lhs += (ubF - alpha * ubS) * muhS * R * dS
-        rhs += g(*pS.target) * muhS * R * dS
+        dK, xbar = dS, pS.target
+    lhs += (ubF - alpha * ubS) * muhS * R * dK
+    rhs += g(*xbar) * muhS * R * dK
 
     gfu = GridFunction(fes) if len(meshes) == 1 else I.GridFunction(fes)
-    gfu.components[5].Set(uF, BND, definedon=mF.Boundaries("inlet"))
-    gfu.components[14].Set(eta, BND, definedon=mS.Boundaries("ends"))
     if len(meshes) == 1:
         free = _free(fes, (topF, topS), (0, 0), (fes.Range(1), fes.Range(10)), fes.FreeDofs(True))
     else:
         free = _free(fes, (topF, topS), (0, fesF.ndof), (fesF.Range(1), fesS.Range(1)), fes.FreeDofs(True))
-    solve_linear_system(lhs, rhs, gfu, free)
+    for b, c in (fixF or {}).items():                                 # the fluid block comes first
+        for d in component_dofs(fesF.components[5], b, c):
+            free.Clear(fesF.Range(5).start + d)
+    return SimpleNamespace(fes=fes, lhs=lhs, rhs=rhs, trial=trial, test=test, DF=DF, DS=DS, mF=mF, mS=mS,
+                           sizes=(fesF.ndof, fesS.ndof), free=free, gfu=gfu, kin=(ubS * muhS * R, dK),
+                           dirichlet=(dirF, dirS))
+
+
+def solve(meshes, order, lamS, muS, fF, fS, g, gS, uF, gNF, eta, gNS, alpha=ALPHA, beta=0.0, tau=1.0,
+          muF=MU_F, transfer=True):
+    """One solve (assemble with the boundaries of the module docstring); uF, eta: Dirichlet data
+    on inlet, ends. Returns the fluid and solid components (9 each, axisymmetric_elasticity.spaces)
+    and their element sets (None: the whole mesh)."""
+    A = assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha, beta, tau, muF, transfer)
+    gfu = A.gfu
+    gfu.components[5].Set(uF, BND, definedon=A.mF.Boundaries("inlet"))
+    gfu.components[14].Set(eta, BND, definedon=A.mS.Boundaries("ends"))
+    solve_linear_system(A.lhs, A.rhs, gfu, A.free)
     c = gfu.components
-    return c[:9], c[9:], DF, DS
+    return c[:9], c[9:], A.DF, A.DS
 
 
 def problem(alpha=ALPHA, beta=0.0, muF=MU_F, E=E_S, nu=NU_S):
