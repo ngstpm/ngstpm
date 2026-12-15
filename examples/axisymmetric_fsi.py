@@ -17,9 +17,10 @@ Boundaries: fluid inlet z = -1/2 Dirichlet, outlet z = 1/2 traction, axis inert;
 z = +-1/2 Dirichlet, outer wall r = R_OUT traction (the pressure level is fixed by the outlet).
 
 Families:
-  fitted         one mesh, fluid and solid subdomains meeting on the curve Sigma (AddCurve, the
-                 elements curved to order k; the faces of Sigma match), maxh h_F in the fluid and
-                 h_S in the solid; the transmission rows on the faces of Sigma, without paths:
+  fitted         one mesh, fluid and solid subdomains meeting on the curve Sigma (an OCC spline
+                 through 201 points of it, the elements curved to order k; the faces of Sigma
+                 match), maxh h_F in the fluid and h_S in the solid; the transmission rows on
+                 the faces of Sigma, without paths:
       Sigma seen from the fluid (equation of uhat_F), traction:
           <[sigma_F n_F - tau_F (u_F - uhat_F)] + [sigma_S n_S - tau_S (eta - etahat)], mu_F>_r
               = <g_nu, mu_F>_r   (the solid term from the solid element of the face);
@@ -49,11 +50,12 @@ eta = axisymmetric_elasticity.DISPLACEMENT, mu_F = 1, E_S = 1, nu_S = 0.3; r_w(z
 throat 1 - DELTA at z = 0), R_OUT = 1.2.
 
 Observed (h_F = 0.2, 0.1, 0.05, 0.025, h_S = 0.7 h_F; EOCs 0.05 -> 0.025, all nine columns): fitted
-k = 1: 2.00 - 2.11, k = 2: 3.07 - 3.24; interpolating k = 1: 1.81 - 2.03, k = 2: 2.99 - 3.12; without
-the transfer k = 2 drops to 1.96 - 1.99 (fluid, eta) and 1.52 - 1.55 (solid stresses), k = 1 keeps
+k = 1: 1.94 - 1.99, k = 2: 2.97 - 3.23 (OCC wall; with the former AddCurve wall 2.00 - 2.11 and
+3.07 - 3.24); interpolating k = 1: 1.81 - 2.03, k = 2: 2.99 - 3.12; without the transfer k = 2 drops to 1.96 - 1.99 (fluid, eta) and 1.52 - 1.55 (solid stresses), k = 1 keeps
 1.90 - 2.00 (gap O(h^2)) with errors 1.2 - 1.5 times larger. Peak 1.3 GB. Tables:
 tests/test_axisymmetric_fsi.py, HDG/reports/axisym-fsi/step12_report.md.
 """
+import math
 from math import log2
 
 import numpy as np
@@ -79,20 +81,31 @@ def phi(Z, Y):
     return Y - rw(Z)
 
 
-def fitted_mesh(hF, hS, order):
-    """One mesh: "fluid" below Sigma (AddCurve), "solid" above; boundaries axis, inlet, outlet,
-    sigma (interior), ends, outer; curved to order."""
-    geo = SplineGeometry()
-    p = [geo.AppendPoint(*q) for q in ((-0.5, 0), (0.5, 0), (0.5, 1), (0.5, R_OUT), (-0.5, R_OUT), (-0.5, 1))]
-    for i, j, bc, l, r in ((0, 1, "axis", 1, 0), (1, 2, "outlet", 1, 0), (2, 3, "ends", 2, 0),
-                           (3, 4, "outer", 2, 0), (4, 5, "ends", 2, 0), (5, 0, "inlet", 1, 0)):
-        geo.Append(["line", p[i], p[j]], leftdomain=l, rightdomain=r, bc=bc)
-    geo.AddCurve(lambda t: (t - 0.5, rw(t - 0.5)), leftdomain=2, rightdomain=1, bc="sigma", maxh=min(hF, hS))
-    geo.SetMaterial(1, "fluid")
-    geo.SetMaterial(2, "solid")
-    geo.SetDomainMaxH(1, hF)
-    geo.SetDomainMaxH(2, hS)
-    mesh = Mesh(geo.GenerateMesh(maxh=max(hF, hS)))
+def fitted_mesh(hF, hS, order, npts=201):
+    """One mesh: "fluid" below Sigma, "solid" above; boundaries axis, inlet, outlet, sigma (interior),
+    ends, outer; curved to order. Sigma is the OCC spline interpolating npts points of r_w (the fluid
+    area 1 - DELTA/2 to 5e-11). Not SplineGeometry.AddCurve: GenerateMesh with it crashed (segfault in
+    netgen::LocalH::SetH) in about half of the processes that built several of these meshes."""
+    from netgen.occ import Face, Glue, OCCGeometry, Pnt, Segment, SplineInterpolation, Wire
+    zs = np.linspace(-0.5, 0.5, npts)
+    sig = SplineInterpolation([Pnt(z, 1 - DELTA / 2 * (1 + math.cos(2 * math.pi * z)), 0) for z in zs])
+    A, B, C, D, E, F = (Pnt(*q, 0) for q in ((-0.5, 0), (0.5, 0), (0.5, 1), (0.5, R_OUT), (-0.5, R_OUT), (-0.5, 1)))
+    fluid = Face(Wire([Segment(A, B), Segment(B, C), sig.Reversed(), Segment(F, A)]))
+    solid = Face(Wire([sig, Segment(C, D), Segment(D, E), Segment(E, F)]))
+    fluid.faces.name, solid.faces.name = "fluid", "solid"
+    fluid.faces.maxh, solid.faces.maxh = hF, hS
+    shape = Glue([fluid, solid])
+    for e in shape.edges:                                             # names by position
+        c = e.center
+        if abs(c.y) < 1e-9:
+            e.name = "axis"
+        elif abs(c.y - R_OUT) < 1e-9:
+            e.name = "outer"
+        elif abs(abs(c.x) - 0.5) < 1e-9:
+            e.name = "ends" if c.y > 1 else ("outlet" if c.x > 0 else "inlet")
+        else:
+            e.name = "sigma"
+    mesh = Mesh(OCCGeometry(shape, dim=2).GenerateMesh(maxh=max(hF, hS)))
     mesh.Curve(order)
     return mesh
 
