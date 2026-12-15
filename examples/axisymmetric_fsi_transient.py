@@ -50,7 +50,24 @@ invisible to matching faces, being orthogonal to P_k on each face). Its integral
 oscillating on the faces, is a boundary layer of width h in the solid: O(t h^{k+1/2}) in the stresses.
 Checks: the exact value of eta + (dt/2) eta' at the path ends in place of K_2 (U + (dt/2) V) removes
 the growth; the exact path increment with the discrete etahat keeps it.
+
+Navier-Stokes (convect=True; step 4): rho_F (u_F . grad) u_F in the fluid, semi-implicit, so that each
+step stays one linear solve (Oseen step): the momentum row at t^{n+1} gets the convective rows of
+axisymmetric_stress.convection with q = r beta,
+    beta = 2 u^n - u^{n-1} (linear extrapolation to t^{n+1}, O(dt^2)),
+each u^m represented by its postprocessed q** (Advection: BDM_{k+1}, div(q**) = 0, normal-continuous;
+the matrix of the postprocessing is factorised once), and tau_F = S/mu_F with S = mu_F + rho_F
+max |beta . n|/2 (oseen_stress.stabilization, beta from u_h). First step (backward Euler): beta = u^0,
+then a corrector with beta = u^1 of that predictor (two solves): without it the O(dt) error of beta
+in the Euler step enters a^1, which Crank-Nicolson carries undamped (fitted, k = 2, h_F = 0.05, T = 0.2,
+2 -> 16 steps: errors 5 - 13 times larger with it off). Formal order 2 in time (CN + O(dt^2)
+extrapolation); measured ~2 until the spatial floor. Convective face terms: do-nothing on every fluid
+boundary face, Sigma included (keep = 0: the uhat rows there are traction rows; the convective flux
+through the fixed Sigma, u . n = eta' . n, is not transmitted to the solid). The matrix changes every
+step: the condensed lhs is reassembled and factorised every step (on the interpolating meshes the
+interface coupling blocks of ngstpm.twomesh, serial, dominate: ~11 s per assembly at h_F = 0.1).
 """
+
 from math import log2
 
 import numpy as np
@@ -58,9 +75,12 @@ from ngsolve import *
 
 import axisymmetric_elasticity as ae
 import axisymmetric_fsi as af
+import axisymmetric_stress as asx
 from axisymmetric_elasticity import INF, R
-from elasticity import lame, stress
+from elasticity import lame, skew, stress
 from fsi_transient import facet_projection
+from ngstpm import restrict
+from oseen_stress import stabilization
 
 BETA, GAMMA = 0.25, 0.5
 t = Parameter(0.0)                                  # the time of the data
@@ -81,8 +101,11 @@ class Transient:
     arguments of axisymmetric_fsi.assemble (dirF, neuF, dirS, neuS, fixF, gNF, gNS); uD, etaD: the
     Dirichlet data on dirF, dirS (None: zero)."""
 
-    def __init__(self, meshes, order, mat, fF, fS, g, gS, dt, uD=None, etaD=None, tau=1.0, transfer=True, **bc):
+    def __init__(self, meshes, order, mat, fF, fS, g, gS, dt, uD=None, etaD=None, tau=1.0, transfer=True,
+                 convect=False, **bc):
         self.order, self.mat, self.dt, self.uD, self.etaD = order, mat, dt, uD, etaD
+        self.convect = convect
+        self.tauF = Parameter(tau)
         self.alpha = alpha = GAMMA / (BETA * dt)
         self.c_v = dt * (1 - BETA / GAMMA)
         self.theta = Parameter(1.0)
@@ -90,9 +113,17 @@ class Transient:
         betaS = rhoS / (BETA * dt ** 2) + mat["K_S"]
         A = af.assemble(meshes, order, mat["lam_S"], mat["mu_S"], fF, fS, g, gS, bc.pop("gNF", None),
                         bc.pop("gNS", None), alpha=alpha, beta=betaS, tau=tau, muF=mat["mu_F"],
-                        transfer=transfer, **bc)
+                        transfer=transfer, tauF=self.tauF, **bc)
         self.A = A
         trial, test = A.trial, A.test
+        if convect:                                 # Oseen rows, rho_F q, q = r beta (set by advect)
+            self.adv = Advection(A, order, mat["mu_F"])
+            self.q = GridFunction(self.adv.q.space)
+            skip = GridFunction(FacetFESpace(A.mF, order=0))
+            skip.Set(1, definedon=A.mF.Boundaries(".*"))          # do-nothing on every fluid boundary, Sigma too
+            asx.convection(A.lhs, trial[:9], test[:9], rhoF * self.q, skip, A.DF)
+            self.beta = af_gridfunction(A)          # its fluid velocity: the extrapolated u_h (for S)
+            self.Uold, self.qold = A.gfu.vec.CreateVector(), self.q.vec.CreateVector()
         dVF = dx(definedonelements=A.DF, bonus_intorder=2)
         dVS = dx(definedonelements=A.DS, bonus_intorder=2)
         A.lhs += rhoF / (self.theta * dt) * trial[3] * test[3] * R * dVF
@@ -140,11 +171,46 @@ class Transient:
         b.data -= self.alpha * (self.K2.mat * tmp)
         return b
 
+    def advect(self, X=None):
+        """The advecting field of the next step: q = r beta, beta = 2 u^n - u^{n-1} (u^n on the
+        first step, or the velocity of the vector X: the corrector of the first step), each
+        velocity by its postprocessed q** (Advection); tau_F = S/mu_F with S = mu_F + rho_F
+        max |beta . n|/2, beta the same combination of u_h (oseen_stress.stabilization)."""
+        rhoF, muF = self.mat["rho_F"], self.mat["mu_F"]
+        qn = self.adv(self.U if X is None else X)
+        bv = self.beta.vec
+        if X is None and self.steps > 0:
+            self.q.vec.data = 2 * qn - self.qold
+            bv.data = 2 * self.U - self.Uold
+        else:
+            self.q.vec.data = qn
+            bv.data = self.U if X is None else X
+        if X is None:
+            self.qold.data = qn
+        S = muF + rhoF * stabilization(self.A.mF, self.beta.components[3], 0.0, self.order, self.A.DF)
+        self.tauF.Set(S / muF)
+
     def step(self, theta):
-        if theta != self._theta:
+        if self.convect:
+            self.advect()
+            self.factor(theta)
+        elif theta != self._theta:
             self.factor(theta)
         t.Set(self.time + self.dt)
         b = self.rhs()
+        x = self.solve(b)
+        if self.convect and self.steps == 0:        # first step: corrector with beta = u^1 of the predictor
+            self.advect(x)
+            self.factor(theta)
+            x = self.solve(self.rhs())
+        if self.convect:
+            self.Uold.data = self.U
+        self.update(x, theta)
+        self.time += self.dt
+        self.steps += 1
+
+    def solve(self, b):
+        """The solution vector of the step with right-hand side b (the Dirichlet data at t)."""
         gfu = self.gfu
         gfu.vec[:] = 0
         c = gfu.components
@@ -157,9 +223,7 @@ class Transient:
         b.data -= lhs.mat * x
         x.data += lhs.harmonic_extension * x
         x.data += self.Ainv_full * b
-        self.update(x, theta)
-        self.time += self.dt
-        self.steps += 1
+        return x
 
     def update(self, x, theta):
         """The state after a step: fluid acceleration (theta-method), solid Newmark."""
@@ -221,6 +285,59 @@ def af_gridfunction(A):
     return GridFunction(A.fes) if A.I is None else A.I.GridFunction(A.fes)
 
 
+class Advection:
+    """q** in HDiv(k + 1) on the fluid elements, div q** = 0, from r u_h, r uhat_h of a state
+    vector: axisymmetric_stress.postprocess_q on the elements of D_F (fitted) or on the fluid
+    mesh (interpolating). Its matrix does not depend on the state: assembled and factorised once;
+    a call assembles the right-hand side and returns q**.vec."""
+
+    def __init__(self, A, order, mu):
+        k, mesh, D = order, A.mF, A.DF
+        on = (lambda V: V) if D is None else (lambda V: restrict(V, D))
+        self.tmp = af_gridfunction(A)
+        sP, p, _, u_h, gam, uhat_h, _, _, s = self.tmp.components[:9]
+        sigma = stress(sP, p)
+        n = specialcf.normal(2)
+        dV = dx(bonus_intorder=2, definedonelements=D)
+        dS = dx(element_boundary=True, bonus_intorder=2, definedonelements=D)
+        self.L = L = GridFunction(on(MatrixValued(L2(mesh, order=k), dim=2)))
+        self.Lcf, self.D = ae.compliance(sigma, s, INF, mu)[0] + skew(gam), D
+        Z = on(H1(mesh, order=k + 2))
+        fes = on(VectorL2(mesh, order=k + 1)) * on(Discontinuous(FacetFESpace(mesh, order=k + 1))) \
+            * on(L2(mesh, order=k)) * Z
+        (us, la, lw, lz), (vs, ma, mw, mz) = fes.TnT()
+
+        def B(u, a, w, z):
+            J = grad(u)
+            return (u * n) * a * dS + u * grad(w) * dV + (J[1, 0] - J[0, 1]) * z * dV
+        lhs = BilinearForm(B(us, ma, mw, mz) + B(vs, la, lw, lz)).Assemble()
+        self.rhs = LinearForm((R * uhat_h * n) * ma * dS + R * u_h * grad(mw) * dV
+                              + (R * (L[1, 0] - L[0, 1]) - u_h[0]) * mz * dV)
+        free = fes.FreeDofs()
+        W, Zr = fes.Range(2), fes.Range(3)
+        for el in mesh.Elements(VOL):                # w in P_k / R
+            if D is None or D[el.nr]:
+                free.Clear(W.start + fes.components[2].GetDofNrs(el)[0])
+        ct = np.array([int(Z.CouplingType(i)) for i in range(Z.ndof)])   # b in b_K P_{k-1}
+        for i in np.nonzero(ct != int(COUPLING_TYPE.LOCAL_DOF))[0]:
+            free.Clear(Zr.start + int(i))
+        self.inv = lhs.mat.Inverse(free, inverse="umfpack")
+        self.sol = GridFunction(fes)
+        self.q = GridFunction(on(HDiv(mesh, order=k + 1)))
+
+    def __call__(self, vec):
+        self.tmp.vec.data = vec
+        self.tmp.components                         # syncs the component GridFunctions (TwoMeshGridFunction)
+        on = {} if self.D is None else dict(definedonelements=self.D)    # (definedonelements=None sets nothing)
+        self.L.Set(self.Lcf, **on)
+        self.rhs.Assemble()
+        self.sol.vec.data = self.inv * self.rhs.vec
+        self.q.Set(self.sol.components[0], dual=True, **on)
+        out = self.q.vec.CreateVector()
+        out.data = self.q.vec
+        return out
+
+
 # ---- manufactured problem (gate 3a) ----------------------------------------------------------
 
 def material(muF=1.0, rhoF=1.0, E=1.0, nu=0.3, rhoS=1.0, KS=0.0):
@@ -233,10 +350,11 @@ def material(muF=1.0, rhoF=1.0, E=1.0, nu=0.3, rhoS=1.0, KS=0.0):
 TF, TP, TS = 1 + sin(t), 1 + sin(t), sin(t) + cos(2 * t)
 
 
-def manufactured(mat):
+def manufactured(mat, convect=False):
     """The fields of axisymmetric_fsi.problem times TF, TP, TS: exF(s) = the exact (u, sigma, s,
     gamma, f) of the s-th time derivative of u_F (Stokes, f without inertia), exS(s) the same for
-    eta; the loads b_F = rho_F u_F' + f, b_S = rho_S eta'' + K_S eta + f; g_0 = u_F - eta', gS."""
+    eta; the loads b_F = rho_F u_F' + f (+ rho_F (u_F . grad) u_F if convect), b_S = rho_S eta''
+    + K_S eta + f; g_0 = u_F - eta', gS."""
     def exF(s):
         W, G, Wr = (c * dt_(TF, s) for c in ae.DIVFREE)
         return ae.manufactured(W, G, Wr, INF, mat["mu_F"], p=y * y * cos(pi * x) * dt_(TP, s))
@@ -246,6 +364,9 @@ def manufactured(mat):
         return ae.manufactured(W, G, Wr, mat["lam_S"], mat["mu_S"])
     F0, F1, S0, S1, S2 = exF(0), exF(1), exS(0), exS(1), exS(2)
     bF = F0[4] + mat["rho_F"] * F1[0]
+    if convect:                                     # (u . grad) u (no swirl; = (1/r) div(r u x u), div^3D u = 0)
+        u = F0[0]
+        bF = bF + mat["rho_F"] * CF((u[0].Diff(x), u[0].Diff(y), u[1].Diff(x), u[1].Diff(y)), dims=(2, 2)) * u
     bS = S0[4] + mat["rho_S"] * S2[0] + mat["K_S"] * S0[0]
     return dict(exF=exF, exS=exS, bF=bF, bS=bS, g=af.at(F0[0] - S1[0]), gS=af.at(S0[1] - F0[1]),
                 gNF=F0[1] * CF((1, 0)), gNS=S0[1] * CF((0, 1)), p=y * y * cos(pi * x) * TP)
@@ -254,16 +375,26 @@ def manufactured(mat):
 COLUMNS = af.COLUMNS + ("S|v-vh|",)
 
 
-def run(family, k, hF, T, nsteps, mat=None, start="euler", transfer=True, ratio=0.7, init="elliptic"):
+def run(family, k, hF, T, nsteps, mat=None, start="euler", transfer=True, ratio=0.7, init="elliptic",
+        geometry="step2", convect=False):
     """From the exact state at t = 0, nsteps steps to T; the errors (COLUMNS) at T. init: the solid
     U, V, A from "elliptic" (Transient.elliptic with the exact eta, eta', eta'' and their static loads)
-    or "l2" (L2 projections)."""
-    mat = mat or material()
-    d = manufactured(mat)
-    meshes = (af.fitted_mesh(hF, ratio * hF, k),) if family == "fitted" else af.interpolating_meshes(hF, ratio * hF)
+    or "l2" (L2 projections). geometry: "step2" (axisymmetric_fsi.py) or "stenosis" (the section
+    MMS_Z of the stenosed tube, stenosis_meshes; mat default material(muF=MMS_MU_F)); convect: Oseen
+    steps (Transient) and the convective load; the fluid starts from the L2 projections of all its
+    fields (q** of u^0 needs uhat, sigma, gamma)."""
+    if geometry == "stenosis":
+        mat = mat or material(muF=MMS_MU_F)
+        meshes = stenosis_meshes(family, hF, ratio * hF, k, *MMS_Z)
+        bc = dict(levelset=stenosis_levelset())
+    else:
+        mat = mat or material()
+        meshes = (af.fitted_mesh(hF, ratio * hF, k),) if family == "fitted" else af.interpolating_meshes(hF, ratio * hF)
+        bc = {}
+    d = manufactured(mat, convect)
     F0, S0 = d["exF"](0), d["exS"](0)
     r = Transient(meshes, k, mat, d["bF"], d["bS"], d["g"], d["gS"], T / nsteps, uD=F0[0], etaD=S0[0],
-                  transfer=transfer, gNF=d["gNF"], gNS=d["gNS"])
+                  transfer=transfer, convect=convect, gNF=d["gNF"], gNS=d["gNS"], **bc)
     t.Set(0.0)
     for vec, s in ((r.U, 0), (r.V, 1), (r.Acc, 2)):
         ex = d["exS"](s)
@@ -271,7 +402,10 @@ def run(family, k, hF, T, nsteps, mat=None, start="euler", transfer=True, ratio=
             r.elliptic(vec, ex[4], ex[0])
         else:
             r.project(vec, 1, ex[1], ex[2], ex[0], ex[3])
-    r.project(r.U, 0, None, None, F0[0], None)
+    if convect:
+        r.project(r.U, 0, F0[1], F0[2], F0[0], F0[3])
+    else:
+        r.project(r.U, 0, None, None, F0[0], None)
     if start == "cn":
         r.project(r.Acc, 0, None, None, d["exF"](1)[0], None)
     r.march(nsteps, start)
@@ -286,17 +420,18 @@ def run(family, k, hF, T, nsteps, mat=None, start="euler", transfer=True, ratio=
     return e, r
 
 
-def study(family, k, hs, T=None, start="euler", transfer=True, ratio=0.7):
+def study(family, k, hs, T=None, start="euler", transfer=True, ratio=0.7, geometry="step2", convect=False):
     """EOC table, dt = h^((k+2)/2): T None: one step of that size; else ceil(T/dt) steps to T."""
     mode = "one step" if T is None else f"T = {T}"
-    print(f"{family}, k = {k}, {mode}, dt = h^({k + 2}/2), start = {start}, h_S = {ratio} h_F"
-          + ("" if transfer else ", no transfer"))
+    print(f"{family}, k = {k}, {mode}, dt = h^({k + 2}/2), start = {start}, h_S = {ratio} h_F, {geometry}"
+          + (", Oseen" if convect else ", Stokes") + ("" if transfer else ", no transfer"))
     print(f"  {'h_F':>6}" + "".join(f"  {c:>9}  eoc " for c in COLUMNS) + "  steps")
     prev, out = None, []
     for h in hs:
         dt = h ** ((k + 2) / 2)
         N = 1 if T is None else int(np.ceil(T / dt - 1e-9))
-        e, _ = run(family, k, h, dt if T is None else T, N, start=start, transfer=transfer, ratio=ratio)
+        e, _ = run(family, k, h, dt if T is None else T, N, start=start, transfer=transfer, ratio=ratio,
+                   geometry=geometry, convect=convect)
         line = f"  {h:6.4f}"
         for j, ej in enumerate(e):
             rr = f"{log2(prev[1][j] / ej) / log2(prev[0] / h):4.2f}" if prev else "  - "
@@ -348,17 +483,179 @@ def pulse_meshes(family, hF, hS, P=PULSE):
     return tuple(out)
 
 
+# ---- compliant stenosis (step 4) -------------------------------------------------------------
+# The tube of PULSE with Sigma r = r_S(z) = R - delta (1 + cos(pi (z - z0)/ell))/2 for |z - z0| < ell,
+# R elsewhere (C^1 at z0 -+ ell); the outer surface r = R + thick stays straight (the wall thickens
+# to 0.225 at the throat). delta = R/4: throat radius 0.375, area reduction 44 %.
+STENOSIS = dict(z0=2.5, ell=0.5, delta=0.125)
+MMS_Z, MMS_MU_F = (1.5, 3.5), 0.1            # the manufactured case: z in MMS_Z (both junctions inside)
+
+
+def stenosis_r(z, P=PULSE, St=STENOSIS):
+    """r_S(z) for floats / arrays."""
+    z = np.asarray(z, dtype=float)
+    a = (z - St["z0"]) / St["ell"]
+    return np.where(np.abs(a) < 1, P["R"] - St["delta"] * (1 + np.cos(np.pi * a)) / 2, P["R"])
+
+
+def stenosis_dr(z, St=STENOSIS):
+    a = (np.asarray(z, dtype=float) - St["z0"]) / St["ell"]
+    return np.where(np.abs(a) < 1, St["delta"] * np.pi / (2 * St["ell"]) * np.sin(np.pi * a), 0.0)
+
+
+def stenosis_levelset(P=PULSE, St=STENOSIS):
+    """phi(Z, Y) = Y - r_S(Z) as a CF (the vertical paths of axisymmetric_fsi.assemble)."""
+    z0, ell, d = St["z0"], St["ell"], St["delta"]
+
+    def phi(Z, Y):
+        a = (Z - z0) / ell
+        return Y - IfPos(1 - a, IfPos(1 + a, P["R"] - d * (1 + cos(pi * a)) / 2, P["R"]), P["R"])
+    return phi
+
+
+def stenosis_polygon(h, za, zb, St=STENOSIS):
+    """z of the points of a polygon of Sigma on [za, zb], about h apart, with vertices at the
+    junctions z0 -+ ell inside (r_S is only C^1 there)."""
+    cuts = [za] + [c for c in (St["z0"] - St["ell"], St["z0"] + St["ell"]) if za < c < zb] + [zb]
+    return np.concatenate([np.linspace(a, b, max(1, round((b - a) / h)) + 1)[:-1] for a, b in zip(cuts, cuts[1:])]
+                          + [[zb]])
+
+
+def stenosis_meshes(family, hF, hS, order, za=0.0, zb=None, P=PULSE, St=STENOSIS):
+    """The stenosed tube on za < z < zb (default the whole tube); boundaries as pulse_meshes.
+    fitted: one mesh (OCC: Sigma = straight segments + a spline through 101 points of r_S on the
+    stenosis with horizontal end tangents, curved to order); interpolating: two independent meshes,
+    each bounded by its polygon of Sigma (stenosis_polygon(h_F), stenosis_polygon(h_S)): the faces
+    of Sigma do not match; vertical paths of nonzero length on the stenosis."""
+    zb = P["L"] if zb is None else zb
+    R0, R1 = P["R"], P["R"] + P["thick"]
+    if family == "fitted":
+        from netgen.occ import Face, Glue, OCCGeometry, Pnt, Segment, SplineInterpolation, Vec, Wire
+        a, b = St["z0"] - St["ell"], St["z0"] + St["ell"]
+        edges = []                                                   # Sigma from za to zb
+        if za < a:
+            edges.append(Segment(Pnt(za, R0, 0), Pnt(a, R0, 0)))
+        zs = np.linspace(max(a, za), min(b, zb), 101)
+        edges.append(SplineInterpolation([Pnt(z, float(stenosis_r(z, P, St)), 0) for z in zs],
+                                         tangents={0: Vec(1, float(stenosis_dr(zs[0], St)), 0),
+                                                   100: Vec(1, float(stenosis_dr(zs[-1], St)), 0)}))
+        if b < zb:
+            edges.append(Segment(Pnt(b, R0, 0), Pnt(zb, R0, 0)))
+        ra, rb = float(stenosis_r(za, P, St)), float(stenosis_r(zb, P, St))
+        A_, B_, C_, D_, E_, F_ = (Pnt(*q, 0) for q in ((za, 0), (zb, 0), (zb, rb), (zb, R1), (za, R1), (za, ra)))
+        fluid = Face(Wire([Segment(A_, B_), Segment(B_, C_)] + [e.Reversed() for e in edges[::-1]]
+                          + [Segment(F_, A_)]))
+        solid = Face(Wire(edges + [Segment(C_, D_), Segment(D_, E_), Segment(E_, F_)]))
+        fluid.faces.name, solid.faces.name = "fluid", "solid"
+        fluid.faces.maxh, solid.faces.maxh = hF, hS
+        shape = Glue([fluid, solid])
+        for e in shape.edges:
+            c = e.center
+            if abs(c.y) < 1e-9:
+                e.name = "axis"
+            elif abs(c.y - R1) < 1e-9:
+                e.name = "outer"
+            elif abs(c.x - za) < 1e-9 or abs(c.x - zb) < 1e-9:
+                e.name = "ends" if c.y > float(stenosis_r(c.x, P, St)) else ("inlet" if abs(c.x - za) < 1e-9 else "outlet")
+            else:
+                e.name = "sigma"
+        mesh = Mesh(OCCGeometry(shape, dim=2).GenerateMesh(maxh=max(hF, hS)))
+        mesh.Curve(order)
+        return (mesh,)
+    from netgen.geom2d import SplineGeometry
+    geo = SplineGeometry()                                           # fluid: axis, outlet, sigma, inlet
+    zs = stenosis_polygon(hF, za, zb, St)[::-1]
+    p = [geo.AppendPoint(za, 0), geo.AppendPoint(zb, 0)] + [geo.AppendPoint(z, float(stenosis_r(z, P, St))) for z in zs]
+    geo.Append(["line", p[0], p[1]], bc="axis")
+    geo.Append(["line", p[1], p[2]], bc="outlet")
+    for i in range(2, len(p) - 1):
+        geo.Append(["line", p[i], p[i + 1]], bc="sigma")
+    geo.Append(["line", p[-1], p[0]], bc="inlet")
+    fluid = Mesh(geo.GenerateMesh(maxh=hF))
+    geo = SplineGeometry()                                           # solid: sigma, ends, outer, ends
+    zs = stenosis_polygon(hS, za, zb, St)
+    p = [geo.AppendPoint(z, float(stenosis_r(z, P, St))) for z in zs] + [geo.AppendPoint(zb, R1), geo.AppendPoint(za, R1)]
+    m = len(zs)
+    for i in range(m - 1):
+        geo.Append(["line", p[i], p[i + 1]], bc="sigma")
+    geo.Append(["line", p[m - 1], p[m]], bc="ends")
+    geo.Append(["line", p[m], p[m + 1]], bc="outer")
+    geo.Append(["line", p[m + 1], p[0]], bc="ends")
+    return fluid, Mesh(geo.GenerateMesh(maxh=hS))
+
+
+def wall_shear(A, gfu, mu, nq=4, St=STENOSIS, P=PULSE):
+    """(z, tau_w) at nq points of each fluid face of Sigma, sorted: tau_w = -t . sigma_h n at
+    xbar = (z, r_S(z)), sigma_h the fluid stress of the element of the face extrapolated there
+    (fitted: xbar is on the curved face up to the geometry error), n = (-r_S', 1)/|.| the normal
+    out of the fluid, t = (1, r_S')/|.|; positive for forward flow (axisymmetric_stress.wall_shear,
+    not scaled). gfu: a GridFunction of A.fes holding the state."""
+    from ngstpm import SideEval
+    mesh, D = A.mF, A.DF
+    if D is None:
+        D = BitArray(mesh.ne)
+        D.Set()
+    c = gfu.components
+    tz, tr_ = Parameter(0.0), Parameter(0.0)
+    sigma = SideEval(stress(c[0], c[1]), CF((tz, tr_)), mesh, D)
+    pts = []
+    for el in mesh.Elements(BND):
+        if el.mat != "sigma":
+            continue
+        K = next(mesh[e] for e in mesh[el.edges[0]].elements if D[e.nr])
+        cK = np.mean([mesh[v].point for v in K.vertices], axis=0)
+        trafo = mesh.GetTrafo(el)
+        for s_ in (np.arange(nq) + 0.5) / nq:
+            mip = trafo(s_)
+            q = np.array((x(mip), y(mip)))
+            mp = mesh(*(q + 1e-3 * (cK - q)))
+            assert mp.nr == K.nr, "the sample point left its element"
+            z = q[0]
+            rz, dr = float(stenosis_r(z, P, St)), float(stenosis_dr(z, St))
+            tz.Set(z)
+            tr_.Set(rz)
+            S = np.array(sigma(mp)).reshape(2, 2)
+            nrm = np.hypot(1, dr)
+            n_, t_ = np.array((-dr, 1)) / nrm, np.array((1, dr)) / nrm
+            pts.append((z, -t_ @ S @ n_))
+    pts.sort()
+    return np.array([a for a, _ in pts]), np.array([b for _, b in pts])
+
+
+def recirculation(zs, tau, St=STENOSIS):
+    """[z_sep, z_reatt] of the first run of tau_w < 0 downstream of the throat z0, or None
+    (axisymmetric_ns.recirculation; a run reaching the end of the samples is not closed)."""
+    from axisymmetric_ns import recirculation as rec
+    out = rec(zs - St["z0"], tau)
+    return None if out is None else (out[0] + St["z0"], out[1] + St["z0"])
+
+
+def locate(mesh, z, r, up, D=None):
+    """The MeshPoint of (z, r), nudged by up (signed) until it is in an element (of D, if given):
+    points of Sigma beyond the polygon, or on the other side of the curved fitted face."""
+    for i in range(200):
+        mp = mesh(z, r + i * up)
+        if mp.nr >= 0 and (D is None or D[mp.nr]):
+            return mp
+    raise RuntimeError(f"({z}, {r}) not located")
+
+
 def pulse(family, k, hF, hS, dt=1e-4, T=12e-3, times=(4e-3, 8e-3, 12e-3), nz=201, start="euler", P=PULSE,
-          log=print):
+          log=print, case="pulse"):
     """March the pressure pulse; returns a dict with z, the axis pressure p_h(z, 0), the radial wall
-    displacement eta_r on Sigma (r = R) and on the mid-wall line r = R + thick/2 (Meddahi's Fig. 5
-    line) at the given times, the state vectors U there, and per step max |p_h(., 0)|, max |eta_r|
-    on Sigma (sanity: bounded, no growth), wall-clock and RSS."""
+    displacement eta_r on Sigma and on the mid-wall line (case "pulse": r = R + thick/2, Meddahi's
+    Fig. 5 line; "stenosis": r = (r_S(z) + R + thick)/2) at the given times, the state vectors U
+    there, and per step max |p_h(., 0)|, max |eta_r| on Sigma (sanity: bounded, no growth),
+    wall-clock and RSS. case "stenosis": the geometry of stenosis_meshes and Navier-Stokes
+    (Transient(convect=True)); also the wall shear stress along Sigma (wall_shear; wss_z, wss) and
+    the recirculation zone downstream of the throat (rec: [z_sep, z_reatt], NaN if none) at the
+    given times, and per step the stabilisation S = tau_F mu_F."""
     import time as clock
     from fsi_transient import rss_mb
     lamS, muS = P["lam_S"], P["mu_S"]
     mat = dict(mu_F=P["mu_F"], rho_F=P["rho_F"], lam_S=lamS, mu_S=muS, rho_S=P["rho_S"], K_S=P["K_S"])
-    meshes = pulse_meshes(family, hF, hS, P)
+    sten = case == "stenosis"
+    meshes = stenosis_meshes(family, hF, hS, k, P=P) if sten else pulse_meshes(family, hF, hS, P)
     p_in = IfPos(P["t_max"] - t, 0.5 * P["p_max"] * (1 - cos(2 * pi * t / P["t_max"])), 0.0)
     zero = CF((0, 0))
     phi_old = af.phi
@@ -366,17 +663,22 @@ def pulse(family, k, hF, hS, dt=1e-4, T=12e-3, times=(4e-3, 8e-3, 12e-3), nz=201
     t0 = clock.time()
     try:
         r = Transient(meshes, k, mat, zero, zero, lambda X, Y: zero, None, dt, dirF="", neuF="inlet",
-                      gNF=CF((p_in, 0)), fixF={"inlet": 1, "outlet": 1}, dirS="ends", neuS="outer")
+                      gNF=CF((p_in, 0)), fixF={"inlet": 1, "outlet": 1}, dirS="ends", neuS="outer",
+                      convect=sten, **(dict(levelset=stenosis_levelset(P)) if sten else {}))
     finally:
         af.phi = phi_old
     A = r.A
     t_setup = clock.time() - t0
     z = np.linspace(0, P["L"], nz)
     zc = np.clip(z, 1e-9, P["L"] - 1e-9)
-    rs, rm = P["R"], P["R"] + P["thick"] / 2
+    R1 = P["R"] + P["thick"]
+    rs = stenosis_r(zc, P) if sten else np.full(nz, P["R"])
+    rm = (rs + R1) / 2 if sten else np.full(nz, P["R"] + P["thick"] / 2)
     pts_F = [A.mF(zz, 1e-9) for zz in zc]
-    pts_S = [A.mS(zz, rs + 1e-6) for zz in zc]               # (r = R itself may locate a fluid element)
-    pts_M = [A.mS(zz, rm) for zz in zc]
+    # eta_r on Sigma: from the solid side (r = r_S may locate a fluid element); interpolating: the solid
+    # polygon is the chord, so points of Sigma between it and Sigma are nudged up onto the solid mesh
+    pts_S = [locate(A.mS, zz, rr + 1e-6, 1e-4, A.DS) for zz, rr in zip(zc, rs)]
+    pts_M = [A.mS(zz, rr) for zz, rr in zip(zc, rm)]
     tmp = af_gridfunction(A)
 
     def sample():
@@ -386,11 +688,14 @@ def pulse(family, k, hF, hS, dt=1e-4, T=12e-3, times=(4e-3, 8e-3, 12e-3), nz=201
         er = c[12][1]
         return (np.array([p(q) for q in pts_F]), np.array([er(q) for q in pts_S]),
                 np.array([er(q) for q in pts_M]))
-    out = dict(z=z, times=np.array(times), p_axis=[], eta_sigma=[], eta_mid=[], U=[], t=[], pmax=[], etamax=[],
-               wall=[], rss=[])
+    out = dict(z=z, r_sigma=rs, r_mid=rm, times=np.array(times), p_axis=[], eta_sigma=[], eta_mid=[], U=[], t=[],
+               pmax=[], etamax=[], wall=[], rss=[])
+    if sten:
+        out.update(wss=[], wss_z=None, rec=[], S=[])
     targets = {int(round(tt / dt)): tt for tt in times}
     nsteps = int(round(T / dt))
-    log(f"pulse {family}, k = {k}, h_F = {hF}, h_S = {hS}, dt = {dt}, T = {T}: {sum(m.ne for m in meshes) if family != 'fitted' else meshes[0].ne} "
+    log(f"{case} {family}, k = {k}, h_F = {hF}, h_S = {hS}, dt = {dt}, T = {T}: "
+        f"{sum(m.ne for m in meshes) if family != 'fitted' else meshes[0].ne} "
         f"elements, {sum(A.sizes)} dofs, setup {t_setup:.1f} s, RSS {rss_mb():.0f} MB")
     t0 = clock.time()
     for n in range(1, nsteps + 1):
@@ -401,16 +706,31 @@ def pulse(family, k, hF, hS, dt=1e-4, T=12e-3, times=(4e-3, 8e-3, 12e-3), nz=201
         out["etamax"].append(np.abs(es).max())
         out["wall"].append(clock.time() - t0)
         out["rss"].append(rss_mb())
+        if sten:
+            out["S"].append(r.tauF.Get() * P["mu_F"])
         if n in targets:
             out["p_axis"].append(p)
             out["eta_sigma"].append(es)
             out["eta_mid"].append(em)
             out["U"].append(np.array(r.U.FV().NumPy()))
+            extra = ""
+            if sten:
+                tmp.vec.data = r.U
+                zw, tw = wall_shear(A, tmp, P["mu_F"], P=P)
+                rec = recirculation(zw, tw)
+                out["wss_z"] = zw
+                out["wss"].append(tw)
+                out["rec"].append((np.nan, np.nan) if rec is None else rec)
+                extra = (f"; tau_w in [{tw.min():.4g}, {tw.max():.4g}] (max at z = {zw[tw.argmax()]:.3f}); "
+                         f"recirculation {'none' if rec is None else f'z in [{rec[0]:.3f}, {rec[1]:.3f}]'}; "
+                         f"S = {out['S'][-1]:.4g}")
             log(f"  t = {r.time * 1e3:5.2f} ms: max p(z, 0) {p.max():.4g} at z = {z[p.argmax()]:.3f}, max eta_r(Sigma) "
                 f"{es.max():.4g} at z = {z[es.argmax()]:.3f}, mid-wall {em.max():.4g}; {out['wall'][-1]:.1f} s, "
-                f"RSS {out['rss'][-1]:.0f} MB")
-    out.update(family=family, k=k, h_F=hF, h_S=hS, dt=dt, T=T, start=start, setup=t_setup, ndof=sum(A.sizes),
-               factorizations=r.factorizations, **{f"param_{a}": b for a, b in P.items()})
+                f"RSS {out['rss'][-1]:.0f} MB" + extra)
+    out.update(case=case, family=family, k=k, h_F=hF, h_S=hS, dt=dt, T=T, start=start, setup=t_setup,
+               ndof=sum(A.sizes), factorizations=r.factorizations, **{f"param_{a}": b for a, b in P.items()})
+    if sten:
+        out.update({f"stenosis_{a}": b for a, b in STENOSIS.items()})
     return out
 
 
@@ -425,13 +745,14 @@ def save_mat(path, out):
                                          cwd=__file__.rsplit("/", 2)[0]).stdout.strip()
     except OSError:
         pass
-    savemat(path, d, do_compression=True)
+    savemat(path, d, do_compression=True, appendmat=False)
 
 
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--case", choices=("rates", "pulse"), default="rates")
+    ap.add_argument("--case", choices=("rates", "pulse", "stenosis"), default="rates",
+                    help="stenosis: the pulse in the stenosed tube with Navier-Stokes")
     ap.add_argument("--family", choices=("fitted", "interpolating"), nargs="+", default=["fitted", "interpolating"])
     ap.add_argument("--k", type=int, nargs="+", default=[1, 2])
     ap.add_argument("--h", type=float, nargs="+", default=[0.2, 0.1, 0.05],
@@ -440,14 +761,23 @@ if __name__ == "__main__":
     ap.add_argument("--dt", type=float, default=1e-4, help="pulse: time step")
     ap.add_argument("--ratio", type=float, help="h_S / h_F (default: rates 0.7, pulse 0.72 = 0.18/0.25)")
     ap.add_argument("--start", choices=("euler", "cn"), default="euler")
-    ap.add_argument("--out", help="pulse: save to OUT.mat")
+    ap.add_argument("--out", help="pulse, stenosis: save to OUT.mat (OUT_<family>.mat with two families; a "
+                    "trailing .mat in OUT is optional)")
+    ap.add_argument("--geometry", choices=("step2", "stenosis"), default="step2", help="rates: the geometry")
+    ap.add_argument("--convect", action="store_true", help="rates: Navier-Stokes (Oseen steps)")
+    ap.add_argument("--threads", type=int, default=1, help="NGSolve TaskManager threads (assembly; the "
+                    "interface coupling blocks of the interpolating family stay serial)")
     a = ap.parse_args()
+    if a.threads > 1:
+        SetNumThreads(a.threads)
+        TaskManager().__enter__()                   # for the whole run
     if a.case == "rates":
         for fam in a.family:
             for k in a.k:
-                study(fam, k, a.h, a.T, a.start, ratio=a.ratio or 0.7)
+                study(fam, k, a.h, a.T, a.start, ratio=a.ratio or 0.7, geometry=a.geometry, convect=a.convect)
     else:
         for fam in a.family:
-            o = pulse(fam, a.k[0], a.h[0], (a.ratio or 0.72) * a.h[0], a.dt, a.T or 12e-3, start=a.start)
+            o = pulse(fam, a.k[0], a.h[0], (a.ratio or 0.72) * a.h[0], a.dt, a.T or 12e-3, start=a.start, case=a.case)
             if a.out:
-                save_mat(a.out if len(a.family) == 1 else a.out.replace(".mat", f"_{fam}.mat"), o)
+                base = a.out[:-4] if a.out.endswith(".mat") else a.out
+                save_mat(base + ("" if len(a.family) == 1 else f"_{fam}") + ".mat", o)
