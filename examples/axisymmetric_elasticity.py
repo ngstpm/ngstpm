@@ -84,15 +84,16 @@ def rows(lhs, rhs, trial, test, lam, mu, f, tau=1.0, beta=0.0, D=None):
     return sigmahat_n
 
 
-def solve(mesh, order, lam, mu, f, g, gN=None, beta=0.0, dirichlet="inlet|wall", neumann="outlet", tau=1.0):
-    """One solve: etahat = g on the faces of dirichlet, sigma_hat n = gN (vector CF, zero if None)
-    on those of neumann, the axis faces (if any) inert. Returns gfu (the components of spaces)."""
-    fes, top = spaces(mesh, order, dirichlet + "|axis")
+def solve(mesh, order, lam, mu, f, g, gN=None, beta=0.0, dirichlet="inlet|wall", neumann="outlet", tau=1.0, D=None):
+    """One solve on the elements of D (default: all): etahat = g on the faces of dirichlet,
+    sigma_hat n = gN (vector CF, zero if None) on those of neumann, the axis faces (if any) inert.
+    Returns gfu (the components of spaces)."""
+    fes, top = spaces(mesh, order, dirichlet + "|axis", D)
     trial, test = fes.TnT()
     lhs = BilinearForm(fes, condense=True)
     rhs = LinearForm(fes)
-    sigmahat_n = rows(lhs, rhs, trial, test, lam, mu, f, tau, beta)
-    lhs += sigmahat_n * test[5] * R * dx(element_boundary=True, bonus_intorder=2)
+    sigmahat_n = rows(lhs, rhs, trial, test, lam, mu, f, tau, beta, D)
+    lhs += sigmahat_n * test[5] * R * dx(element_boundary=True, definedonelements=D, bonus_intorder=2)
     if gN is not None:
         rhs += gN * test[5] * R * ds(neumann, skeleton=True, bonus_intorder=2)
     gfu = GridFunction(fes)

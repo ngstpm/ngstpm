@@ -161,9 +161,10 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
     the Dirichlet boundaries of uhat_F, etahat (the fluid axis is added, inert); gNF, gNS: the
     tractions (None: 0) on neuF, neuS; fixF {boundary: c}: component c of uhat_F prescribed there
     (its flux row is not free; component_bc.py), e.g. u_r on an inlet loaded by a normal traction.
-    Returns a SimpleNamespace: fes, lhs (condensed), rhs, trial, test, DF, DS, mF, mS, sizes (fluid
-    dof block), free, gfu, and kin = (the solid term T(etahat) mu_S r of the kinematic row, its
-    measure): with alpha_S it is the history operator K_2 of fsi_transient.py."""
+    Returns a SimpleNamespace: fes, lhs (condensed), rhs, trial, test, DF, DS, mF, mS, I (the
+    Interface; None: fitted), sizes (the fluid and solid dof blocks, fluid first), free, gfu, and
+    kin = (the solid term T(etahat) mu_S r of the kinematic row, its measure): with alpha_S it is
+    the history operator K_2 of fsi_transient.py."""
     from types import SimpleNamespace
     from component_bc import component_dofs
     n = specialcf.normal(2)
@@ -235,6 +236,7 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
         for d in component_dofs(fesF.components[5], b, c):
             free.Clear(fesF.Range(5).start + d)
     return SimpleNamespace(fes=fes, lhs=lhs, rhs=rhs, trial=trial, test=test, DF=DF, DS=DS, mF=mF, mS=mS,
+                           I=None if len(meshes) == 1 else I,
                            sizes=(fesF.ndof, fesS.ndof), free=free, gfu=gfu, kin=(ubS * muhS * R, dK),
                            dirichlet=(dirF, dirS))
 
