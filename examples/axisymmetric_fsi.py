@@ -154,13 +154,16 @@ def _free(fes, tops, offsets, ranges, free):
 
 
 def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, beta=0.0, tau=1.0, muF=MU_F,
-             transfer=True, dirF="inlet", neuF="outlet", dirS="ends", neuS="outer", fixF=None):
+             transfer=True, dirF="inlet", neuF="outlet", dirS="ends", neuS="outer", fixF=None, tauF=None,
+             levelset=None):
     """The forms of the module docstring. meshes: (mesh,) (fitted, materials "fluid", "solid") or
     (mesh_F, mesh_S) (interpolating). g(X, Y): kinematic data at xbar; gS(X, Y): the stress jump
     sigma_S - sigma_F at xbar (2x2, meridian; None: g_nu = 0), g_nu = gS(xbar) n_S; dirF, dirS:
     the Dirichlet boundaries of uhat_F, etahat (the fluid axis is added, inert); gNF, gNS: the
     tractions (None: 0) on neuF, neuS; fixF {boundary: c}: component c of uhat_F prescribed there
     (its flux row is not free; component_bc.py), e.g. u_r on an inlet loaded by a normal traction.
+    tauF: the fluid's tau (tau_F = tauF mu_F; None: tau; a Parameter for the Oseen steps of
+    axisymmetric_fsi_transient.py, S = tauF mu_F); levelset(Z, Y): Sigma of the paths (None: phi).
     Returns a SimpleNamespace: fes, lhs (condensed), rhs, trial, test, DF, DS, mF, mS, I (the
     Interface; None: fitted), sizes (the fluid and solid dof blocks, fluid first), free, gfu, and
     kin = (the solid term T(etahat) mu_S r of the kinematic row, its measure): with alpha_S it is
@@ -169,6 +172,8 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
     from component_bc import component_dofs
     n = specialcf.normal(2)
     bonus = max(6, 2 * order)
+    tauF = tau if tauF is None else tauF
+    levelset = phi if levelset is None else levelset
     dirF = "|".join(b for b in (dirF, "axis") if b)
     if len(meshes) == 1:
         mesh = mF = mS = meshes[0]
@@ -180,7 +185,7 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
     else:
         mF, mS = meshes
         DF = DS = None
-        pF, pS = (transfer_paths(m, phi, kind="vertical", order=order + 4, facets=m.Boundaries("sigma"))
+        pF, pS = (transfer_paths(m, levelset, kind="vertical", order=order + 4, facets=m.Boundaries("sigma"))
                   for m in meshes)
         I = pair(pF, pS)                                              # side 1: fluid, side 2: solid
         dF, dS = (I.ds(side=i, bonus_intorder=bonus) for i in (1, 2))
@@ -189,9 +194,9 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
         lhs, rhs = I.BilinearForm(fes, condense=True), I.LinearForm(fes)
     trial, test = fes.TnT()
     F, S = (trial[:9], test[:9]), (trial[9:], test[9:])
-    for (tr, te), lam, mu, f, D, b, m, neu, gN in ((F, INF, muF, fF, DF, 0.0, mF, neuF, gNF),
-                                                 (S, lamS, muS, fS, DS, beta, mS, neuS, gNS)):
-        sigmahat_n = rows(lhs, rhs, tr, te, lam, mu, f, tau, b, D)
+    for (tr, te), lam, mu, f, D, b, m, neu, gN, ta in ((F, INF, muF, fF, DF, 0.0, mF, neuF, gNF, tauF),
+                                                     (S, lamS, muS, fS, DS, beta, mS, neuS, gNS, tau)):
+        sigmahat_n = rows(lhs, rhs, tr, te, lam, mu, f, ta, b, D)
         onsigma = GridFunction(FacetFESpace(m, order=0))
         onsigma.Set(1, definedon=m.Boundaries("sigma"))
         lhs += (1 - onsigma) * sigmahat_n * te[5] * R * dx(element_boundary=True, definedonelements=D,
@@ -203,7 +208,7 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
 
     if len(meshes) == 1:                                              # fitted: the faces of Sigma
         bF, bS = (boundary_ds(mesh, D, bonus_intorder=bonus) for D in (DF, DS))
-        lhs += (stress(sPF, wF) * n - tau * muF * (u - uhat)) * muhF * R * bF
+        lhs += (stress(sPF, wF) * n - tauF * muF * (u - uhat)) * muhF * R * bF
         lhs += (stress(sPS, wS) * n - tau * muS * (eta_ - etahat)) * muhF * R * bS
         if gS is not None:                                            # g_nu = (sigma_S - sigma_F) n_S, n_S = -n_F
             rhs += -gS(x, y) * n * muhF * R * bF
@@ -212,7 +217,7 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
         # Gamma_h^F, traction: sigma_F n_F + sigma_S n_S = g_nu at xbar, nubar = n_F = -n_S
         xbar, nubar = pF.target, pF.target_normal
         ev = (lambda q: q.Extrapolate(xbar)) if transfer else (lambda q: q.Extrapolate())
-        tF = ev(sPF) * nubar - tau * muF * (u - uhat)
+        tF = ev(sPF) * nubar - tauF * muF * (u - uhat)
         tS = -ev(sPS) * nubar - tau * muS * (eta_.Extrapolate() - etahat.Extrapolate())
         lhs += (tF + tS) * muhF * R * dF
         if gS is not None:
