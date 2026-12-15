@@ -28,7 +28,7 @@ def rates(family, k, hs, T=None):
 def test_one_step(family):
     """One Oseen step (Euler, with the corrector) on the stenosis section z in (1.5, 3.5), k = 2,
     h_F = 0.2 -> 0.1 (min 2.69 fitted, S|t; 3.18 at 0.1 -> 0.05). k = 1 is covered by test_march
-    (one step at 0.2 -> 0.1 is pre-asymptotic in the solid velocity, 1.60 / 1.52; 2.08 at 0.1 -> 0.05)."""
+    (one step at 0.2 -> 0.1 is pre-asymptotic in the solid: 1.60 fitted, 1.74 interpolating; 2.08 at 0.1 -> 0.05)."""
     r, E = rates(family, 2, (0.2, 0.1))
     assert min(r) > 3 - 0.35, (r, E)
 
