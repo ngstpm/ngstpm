@@ -99,18 +99,25 @@ class Transient:
     mat: dict mu_F, rho_F, lam_S, mu_S, rho_S, K_S; fF, fS: the loads b_F, b_S (CFs in x, y, t);
     g(X, Y): g_0 at xbar; gS(X, Y): sigma_S - sigma_F at xbar (None: g_nu = 0); bc: keyword
     arguments of axisymmetric_fsi.assemble (dirF, neuF, dirS, neuS, fixF, gNF, gNS); uD, etaD: the
-    Dirichlet data on dirF, dirS (None: zero)."""
+    Dirichlet data on dirF, dirS (None: zero). extrapolate (convect): beta = 2 u^n - u^{n-1} after
+    the first step; False: beta = u^n (first order; with backward Euler throughout and large dt, the
+    Picard iteration of steady Navier-Stokes). newmark: (beta, gamma) of the solid (default the
+    average acceleration 1/4, 1/2, non-dissipative; gamma > 1/2 with beta = (gamma + 1/2)^2/4 damps
+    the modes with omega dt >> 1 by (3/2 - gamma)/(gamma + 1/2) per step); the kinematic row then
+    carries the history v^{n+1} = alpha (eta^{n+1} - eta^n) + (1 - gamma/beta) v^n + dt (1 - gamma/(2 beta)) a^n."""
 
     def __init__(self, meshes, order, mat, fF, fS, g, gS, dt, uD=None, etaD=None, tau=1.0, transfer=True,
-                 convect=False, **bc):
+                 convect=False, extrapolate=True, newmark=(BETA, GAMMA), **bc):
         self.order, self.mat, self.dt, self.uD, self.etaD = order, mat, dt, uD, etaD
-        self.convect = convect
+        self.convect, self.extrapolate = convect, extrapolate
         self.tauF = Parameter(tau)
-        self.alpha = alpha = GAMMA / (BETA * dt)
-        self.c_v = dt * (1 - BETA / GAMMA)
+        self.nb, self.ng = nb, ng = newmark
+        self.alpha = alpha = ng / (nb * dt)
+        self.c_v = dt * (1 - nb / ng)
+        self.c_a = dt ** 2 * (0.5 - nb / ng)                          # 0 for beta = gamma/2
         self.theta = Parameter(1.0)
         rhoF, rhoS = mat["rho_F"], mat["rho_S"]
-        betaS = rhoS / (BETA * dt ** 2) + mat["K_S"]
+        betaS = rhoS / (nb * dt ** 2) + mat["K_S"]
         A = af.assemble(meshes, order, mat["lam_S"], mat["mu_S"], fF, fS, g, gS, bc.pop("gNF", None),
                         bc.pop("gNS", None), alpha=alpha, beta=betaS, tau=tau, muF=mat["mu_F"],
                         transfer=transfer, tauF=self.tauF, **bc)
@@ -165,9 +172,10 @@ class Transient:
         b.data = load
         tmp.data = (1 / (th * dt)) * self.U + ((1 - th) / th) * self.Acc
         b.data += self.MF.mat * tmp
-        tmp.data = (1 / (BETA * dt ** 2)) * self.U + (1 / (BETA * dt)) * self.V + ((0.5 - BETA) / BETA) * self.Acc
+        nb = self.nb
+        tmp.data = (1 / (nb * dt ** 2)) * self.U + (1 / (nb * dt)) * self.V + ((0.5 - nb) / nb) * self.Acc
         b.data += self.MS.mat * tmp
-        tmp.data = self.U + self.c_v * self.V
+        tmp.data = self.U + self.c_v * self.V + self.c_a * self.Acc
         b.data -= self.alpha * (self.K2.mat * tmp)
         return b
 
@@ -179,7 +187,7 @@ class Transient:
         rhoF, muF = self.mat["rho_F"], self.mat["mu_F"]
         qn = self.adv(self.U if X is None else X)
         bv = self.beta.vec
-        if X is None and self.steps > 0:
+        if X is None and self.steps > 0 and self.extrapolate:
             self.q.vec.data = 2 * qn - self.qold
             bv.data = 2 * self.U - self.Uold
         else:
@@ -231,15 +239,16 @@ class Transient:
         X, U, V, A = (v.FV().NumPy() for v in (x, self.U, self.V, self.Acc))
         F, S = self.F, self.S
         A[F] = (X[F] - U[F]) / (theta * dt) - ((1 - theta) / theta) * A[F]
-        a1 = (X[S] - U[S] - dt * V[S]) / (BETA * dt ** 2) - ((0.5 - BETA) / BETA) * A[S]
-        V[S] += dt * ((1 - GAMMA) * A[S] + GAMMA * a1)
+        nb, ng = self.nb, self.ng
+        a1 = (X[S] - U[S] - dt * V[S]) / (nb * dt ** 2) - ((0.5 - nb) / nb) * A[S]
+        V[S] += dt * ((1 - ng) * A[S] + ng * a1)
         A[S] = a1
         U[:] = X
 
-    def march(self, nsteps, start="euler", monitor=None):
-        """start: "euler" (theta = 1 at the first step of the run, then 1/2) or "cn"."""
+    def march(self, nsteps, start="euler", monitor=None, theta=0.5):
+        """start: "euler" (theta = 1 at the first step of the run, then theta) or "cn"."""
         for _ in range(nsteps):
-            self.step(1.0 if start == "euler" and self.steps == 0 else 0.5)
+            self.step(1.0 if start == "euler" and self.steps == 0 else theta)
             if monitor is not None:
                 monitor(self)
 
@@ -513,22 +522,40 @@ def stenosis_levelset(P=PULSE, St=STENOSIS):
     return phi
 
 
-def stenosis_polygon(h, za, zb, St=STENOSIS):
-    """z of the points of a polygon of Sigma on [za, zb], about h apart, with vertices at the
-    junctions z0 -+ ell inside (r_S is only C^1 there)."""
-    cuts = [za] + [c for c in (St["z0"] - St["ell"], St["z0"] + St["ell"]) if za < c < zb] + [zb]
-    return np.concatenate([np.linspace(a, b, max(1, round((b - a) / h)) + 1)[:-1] for a, b in zip(cuts, cuts[1:])]
-                          + [[zb]])
+def stenosis_polygon(h, za, zb, St=STENOSIS, zone=None, hnear=None):
+    """z of the points of a polygon of Sigma on [za, zb], about h apart (hnear on z in zone), with
+    vertices at the junctions z0 -+ ell inside (r_S is only C^1 there) and at the ends of zone."""
+    inner = (St["z0"] - St["ell"], St["z0"] + St["ell"]) + (tuple(zone) if zone else ())
+    cuts = [za] + sorted(c for c in inner if za < c < zb) + [zb]
+
+    def size(a, b):
+        return hnear if zone and zone[0] <= (a + b) / 2 <= zone[1] else h
+    return np.concatenate([np.linspace(a, b, max(1, round((b - a) / size(a, b))) + 1)[:-1]
+                           for a, b in zip(cuts, cuts[1:])] + [[zb]])
 
 
-def stenosis_meshes(family, hF, hS, order, za=0.0, zb=None, P=PULSE, St=STENOSIS):
+def refinement(maxh, zone, hF, hS, P=PULSE):
+    """MeshingParameters(maxh) with h <= hF on the fluid strip and hS on the wall strip of z in zone
+    (RestrictHLine along lines r = const, hF apart; None: no zone)."""
+    from netgen.meshing import MeshingParameters, Pnt
+    mp = MeshingParameters(maxh=maxh)
+    if zone:
+        R0, R1 = P["R"], P["R"] + P["thick"]
+        for rr in np.concatenate([np.arange(0, R0, hF), np.arange(R0, R1 + 1e-9, hS)]):
+            mp.RestrictHLine(Pnt(zone[0], rr, 0), Pnt(zone[1], rr, 0), hF if rr < R0 else hS)
+    return mp
+
+
+def stenosis_meshes(family, hF, hS, order, za=0.0, zb=None, P=PULSE, St=STENOSIS, zone=None, hnear=None):
     """The stenosed tube on za < z < zb (default the whole tube); boundaries as pulse_meshes.
+    zone, hnear: the fluid mesh size hnear (the solid hnear h_S/h_F) on z in zone (refinement).
     fitted: one mesh (OCC: Sigma = straight segments + a spline through 101 points of r_S on the
     stenosis with horizontal end tangents, curved to order); interpolating: two independent meshes,
     each bounded by its polygon of Sigma (stenosis_polygon(h_F), stenosis_polygon(h_S)): the faces
     of Sigma do not match; vertical paths of nonzero length on the stenosis."""
     zb = P["L"] if zb is None else zb
     R0, R1 = P["R"], P["R"] + P["thick"]
+    hS_near = None if hnear is None else hnear * hS / hF
     if family == "fitted":
         from netgen.occ import Face, Glue, OCCGeometry, Pnt, Segment, SplineInterpolation, Vec, Wire
         a, b = St["z0"] - St["ell"], St["z0"] + St["ell"]
@@ -559,21 +586,21 @@ def stenosis_meshes(family, hF, hS, order, za=0.0, zb=None, P=PULSE, St=STENOSIS
                 e.name = "ends" if c.y > float(stenosis_r(c.x, P, St)) else ("inlet" if abs(c.x - za) < 1e-9 else "outlet")
             else:
                 e.name = "sigma"
-        mesh = Mesh(OCCGeometry(shape, dim=2).GenerateMesh(maxh=max(hF, hS)))
+        mesh = Mesh(OCCGeometry(shape, dim=2).GenerateMesh(mp=refinement(max(hF, hS), zone, hnear, hS_near, P)))
         mesh.Curve(order)
         return (mesh,)
     from netgen.geom2d import SplineGeometry
     geo = SplineGeometry()                                           # fluid: axis, outlet, sigma, inlet
-    zs = stenosis_polygon(hF, za, zb, St)[::-1]
+    zs = stenosis_polygon(hF, za, zb, St, zone, hnear)[::-1]
     p = [geo.AppendPoint(za, 0), geo.AppendPoint(zb, 0)] + [geo.AppendPoint(z, float(stenosis_r(z, P, St))) for z in zs]
     geo.Append(["line", p[0], p[1]], bc="axis")
     geo.Append(["line", p[1], p[2]], bc="outlet")
     for i in range(2, len(p) - 1):
         geo.Append(["line", p[i], p[i + 1]], bc="sigma")
     geo.Append(["line", p[-1], p[0]], bc="inlet")
-    fluid = Mesh(geo.GenerateMesh(maxh=hF))
+    fluid = Mesh(geo.GenerateMesh(mp=refinement(hF, zone, hnear, hS_near, P)))
     geo = SplineGeometry()                                           # solid: sigma, ends, outer, ends
-    zs = stenosis_polygon(hS, za, zb, St)
+    zs = stenosis_polygon(hS, za, zb, St, zone, hS_near)
     p = [geo.AppendPoint(z, float(stenosis_r(z, P, St))) for z in zs] + [geo.AppendPoint(zb, R1), geo.AppendPoint(za, R1)]
     m = len(zs)
     for i in range(m - 1):
@@ -581,7 +608,7 @@ def stenosis_meshes(family, hF, hS, order, za=0.0, zb=None, P=PULSE, St=STENOSIS
     geo.Append(["line", p[m - 1], p[m]], bc="ends")
     geo.Append(["line", p[m], p[m + 1]], bc="outer")
     geo.Append(["line", p[m + 1], p[0]], bc="ends")
-    return fluid, Mesh(geo.GenerateMesh(maxh=hS))
+    return fluid, Mesh(geo.GenerateMesh(mp=refinement(hS, zone, hnear, hS_near, P)))
 
 
 def wall_shear(A, gfu, mu, nq=4, St=STENOSIS, P=PULSE):
@@ -734,6 +761,110 @@ def pulse(family, k, hF, hS, dt=1e-4, T=12e-3, times=(4e-3, 8e-3, 12e-3), nz=201
     return out
 
 
+# ---- steady limit: Deshpande's M0 (step 4 check) ---------------------------------------------
+# With the interface fixed and a constant inlet pressure, the steady state of the coupled problem has
+# eta' = 0, so the fluid solves steady Navier-Stokes in the rigid stenosed tube with no slip on Sigma:
+# the M0 stenosis of Deshpande (deshpande_stenosis.py; a = 1/2, Z_0 = 1 in radii, throat radius R/2),
+# here with R = 0.5 cm, the wall of PULSE (outer surface r = R + 0.1 straight, the same solid) and the
+# tube -20 R < z < 30 R (taps at -+16 R, reattachment below 6 R for Re <= 100). Inlet: the normal
+# traction p_in(t) (ramped by (1 - cos(pi t/t_ramp))/2) with u_r = 0, compatible with Poiseuille
+# flow; outlet traction free, u_r = 0. Re = 2 U_mean R rho_F/mu_F with U_mean from the steady flux.
+M0 = dict(PULSE, L=25.0, za=-10.0, zone=(-1.0, 4.0))
+M0_STENOSIS = dict(z0=0.0, ell=0.5, delta=0.25)                  # ell = Z_0 R, delta = a R
+
+
+def m0_inlet_pressure(Re, P=M0):
+    """p_in for the target Re: Poiseuille over the tube, 8 mu U L/R^2, plus the excess of the stenosis,
+    rho U^2 (4.178 + 192.55/Re) (the Taylor-Hood M0 values of Delta p - 512/Re at Re = 50, 100,
+    deshpande-benchmark, linear in 1/Re); U = Re mu/(2 R rho)."""
+    rho, mu, R0 = P["rho_F"], P["mu_F"], P["R"]
+    U = Re * mu / (2 * R0 * rho)
+    return 8 * mu * U * P["L"] / R0 ** 2 + rho * U * U * (4.178 + 192.55 / Re)
+
+
+def steady_m0(family, k, hF, hnear, Re=50.0, pin=None, dt=2.0, t_ramp=6.0, tol=1e-8, maxsteps=200, ratio=0.72,
+              extrapolate=False, newmark=(0.5625, 1.0), P=M0, St=M0_STENOSIS, log=print):
+    """March the coupled transient (Oseen steps, Newmark solid) from rest to steady state under the
+    inlet pressure pin (default m0_inlet_pressure(Re)), backward Euler in the fluid at every step,
+    beta = u^n (extrapolate False) and the dissipative Newmark (9/16, 1) in the solid (the average
+    acceleration rings: modes with omega dt >> 1 are not damped, and stall |du|/|u| near 2e-5). Stops when |u^{n+1} - u^n| <= tol |u^{n+1}| (Euclidean norm of the
+    fluid velocity dofs) after the ramp. Returns a dict: Re (realised), U_mean, the reattachment point
+    and separation (deshpande_stenosis.crossings of tau_w, in radii from the throat), Delta p/(rho U^2)
+    between the taps -+16 R at r = R/2, the deviation of w(z = -5 R, r) from Poiseuille, max |eta'| on
+    Sigma, the history of the relative change, steps, wall time, RSS, the final state U."""
+    import time as clock
+    from deshpande_stenosis import TAPS, crossings
+    from fsi_transient import rss_mb
+    R0, za, zb, z0 = P["R"], P["za"], P["za"] + P["L"], St["z0"]
+    mat = dict(mu_F=P["mu_F"], rho_F=P["rho_F"], lam_S=P["lam_S"], mu_S=P["mu_S"], rho_S=P["rho_S"], K_S=P["K_S"])
+    pin = m0_inlet_pressure(Re, P) if pin is None else pin
+    t0 = clock.time()
+    meshes = stenosis_meshes(family, hF, ratio * hF, k, za, zb, P, St, zone=P["zone"], hnear=hnear)
+    p_in = IfPos(t_ramp - t, 0.5 * pin * (1 - cos(pi * t / t_ramp)), pin)
+    zero = CF((0, 0))
+    r = Transient(meshes, k, mat, zero, zero, lambda X, Y: zero, None, dt, dirF="", neuF="inlet",
+                  gNF=CF((p_in, 0)), fixF={"inlet": 1, "outlet": 1}, dirS="ends", neuS="outer",
+                  convect=True, extrapolate=extrapolate, newmark=newmark, levelset=stenosis_levelset(P, St))
+    A = r.A
+    t_setup = clock.time() - t0
+    log(f"steady-m0 {family}, k = {k}, h_F = {hF} (near {hnear}), h_S = {ratio} h_F, dt = {dt}, t_ramp = {t_ramp}, "
+        f"Newmark {newmark}, "
+        f"p_in = {pin:.6g}, mu_F = {P['mu_F']}: {sum(A.sizes)} dofs, setup {t_setup:.1f} s, RSS {rss_mb():.0f} MB")
+    tmp = af_gridfunction(A)
+
+    def velocity(vec):
+        tmp.vec.data = vec
+        return np.array(tmp.components[3].vec.FV().NumPy())
+    zS = np.linspace(za + 0.01, zb - 0.01, 501)
+    pts_S = [locate(A.mS, zz, float(stenosis_r(zz, P, St)) + 1e-6, 1e-4, A.DS) for zz in zS]
+    hist, t0 = [], clock.time()
+    u_old = velocity(r.U)
+    for n in range(1, maxsteps + 1):
+        r.march(1, "euler", theta=1.0)
+        u_new = velocity(r.U)
+        rel = np.linalg.norm(u_new - u_old) / np.linalg.norm(u_new)
+        u_old = u_new
+        tmp.vec.data = r.V
+        vS = max(np.hypot(*tmp.components[12](q)) for q in pts_S)
+        hist.append((r.time, rel, vS))
+        log(f"  step {n:3d}, t = {r.time:7.2f}: |du|/|u| {rel:.3e}, max |eta'| on Sigma {vS:.3e}, "
+            f"{clock.time() - t0:.0f} s, RSS {rss_mb():.0f} MB")
+        if r.time >= t_ramp and rel < tol:
+            break
+    wall = clock.time() - t0
+    tmp.vec.data = r.U
+    c = tmp.components
+    w = c[3][0]
+
+    def flux(z, n=400):                                              # int_0^r_S w r dr, midpoint rule
+        rs = float(stenosis_r(z, P, St))
+        s_ = (np.arange(n) + 0.5) / n * rs
+        return sum(w(A.mF(z, si)) * si for si in s_) * rs / n
+    Q = {z: flux(z) for z in (za + 0.05, -5 * R0, z0, 10 * R0, zb - 0.05)}
+    U = 2 * Q[-5 * R0] / R0 ** 2
+    Re_ = P["rho_F"] * U * 2 * R0 / P["mu_F"]
+    rr = np.linspace(0, R0, 51)[:-1]
+    prof = np.array([w(A.mF(-5 * R0, q)) for q in rr])
+    dev = np.abs(prof - 2 * U * (1 - (rr / R0) ** 2)).max() / (2 * U)
+    zw, tw = wall_shear(A, tmp, P["mu_F"], St=St, P=P)
+    sep, reatt, mint = crossings((zw - z0) / R0, tw)
+    pr = -(Trace(stress(c[0], c[1])) + c[8]) / 3
+    pt = [pr(A.mF(z0 + T_ * R0, R0 / 2)) for T_ in TAPS]
+    dp = (pt[0] - pt[1]) / (P["rho_F"] * U * U)
+    out = dict(case="steady-m0", family=family, k=k, h_F=hF, hnear=hnear, h_S=ratio * hF, dt=dt, t_ramp=t_ramp,
+               newmark=np.array(newmark),
+               p_in=pin, mu_F=P["mu_F"], Re=Re_, U_mean=U, flux_z=np.array(list(Q)), flux=np.array(list(Q.values())),
+               reatt=np.nan if reatt is None else reatt, sep=np.nan if sep is None else sep, min_tau=mint, dp=dp,
+               p_taps=np.array(pt), poiseuille_dev=dev, wss_z=zw, wss=tw, hist=np.array(hist), steps=len(hist),
+               wall=wall, setup=t_setup, rss=rss_mb(), ndof=sum(A.sizes), U=[np.array(r.U.FV().NumPy())],
+               **{f"param_{a}": b for a, b in P.items() if a != "zone"}, zone=np.array(P["zone"]),
+               **{f"stenosis_{a}": b for a, b in St.items()})
+    log(f"  Re = {Re_:.4f} (U_mean {U:.6g}; flux at z = {list(Q)}: {[f'{q:.6g}' for q in Q.values()]}), "
+        f"reattachment {out['reatt']:.4f} R, separation {out['sep']:.4f} R, Delta p/(rho U^2) {dp:.4f} "
+        f"(Poiseuille {512 / Re_:.4f}), w(-5R) vs Poiseuille {dev:.2e}; {len(hist)} steps, {wall:.0f} s")
+    return out
+
+
 def save_mat(path, out):
     """out (pulse) to a .mat file, double precision; lists become arrays (times x points)."""
     from scipy.io import savemat
@@ -751,14 +882,19 @@ def save_mat(path, out):
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--case", choices=("rates", "pulse", "stenosis"), default="rates",
-                    help="stenosis: the pulse in the stenosed tube with Navier-Stokes")
+    ap.add_argument("--case", choices=("rates", "pulse", "stenosis", "steady-m0"), default="rates",
+                    help="stenosis: the pulse in the stenosed tube with Navier-Stokes; steady-m0: march to the "
+                    "steady state in Deshpande's M0 stenosis (steady_m0)")
     ap.add_argument("--family", choices=("fitted", "interpolating"), nargs="+", default=["fitted", "interpolating"])
     ap.add_argument("--k", type=int, nargs="+", default=[1, 2])
     ap.add_argument("--h", type=float, nargs="+", default=[0.2, 0.1, 0.05],
                     help="rates: h_F of the levels; pulse: h_F (h_S = --ratio h_F)")
     ap.add_argument("--T", type=float, default=None, help="final time (rates default: one step; pulse 12e-3)")
-    ap.add_argument("--dt", type=float, default=1e-4, help="pulse: time step")
+    ap.add_argument("--dt", type=float, help="pulse, stenosis: time step (default 1e-4); steady-m0 (default 2)")
+    ap.add_argument("--hnear", type=float, help="steady-m0: h_F on the refinement zone (default h_F)")
+    ap.add_argument("--Re", type=float, nargs="+", default=[50.0], help="steady-m0: target Reynolds numbers")
+    ap.add_argument("--pin", type=float, help="steady-m0: inlet pressure (default m0_inlet_pressure(Re))")
+    ap.add_argument("--t-ramp", type=float, default=6.0, help="steady-m0: ramp time of the inlet pressure")
     ap.add_argument("--ratio", type=float, help="h_S / h_F (default: rates 0.7, pulse 0.72 = 0.18/0.25)")
     ap.add_argument("--start", choices=("euler", "cn"), default="euler")
     ap.add_argument("--out", help="pulse, stenosis: save to OUT.mat (OUT_<family>.mat with two families; a "
@@ -771,13 +907,22 @@ if __name__ == "__main__":
     if a.threads > 1:
         SetNumThreads(a.threads)
         TaskManager().__enter__()                   # for the whole run
-    if a.case == "rates":
+    if a.case == "steady-m0":
+        for fam in a.family:
+            for Re in a.Re:
+                o = steady_m0(fam, a.k[0], a.h[0], a.hnear or a.h[0], Re, a.pin, a.dt or 2.0, a.t_ramp,
+                              ratio=a.ratio or 0.72)
+                if a.out:
+                    base = a.out[:-4] if a.out.endswith(".mat") else a.out
+                    save_mat(f"{base}_{fam}_Re{Re:g}.mat", o)
+    elif a.case == "rates":
         for fam in a.family:
             for k in a.k:
                 study(fam, k, a.h, a.T, a.start, ratio=a.ratio or 0.7, geometry=a.geometry, convect=a.convect)
     else:
         for fam in a.family:
-            o = pulse(fam, a.k[0], a.h[0], (a.ratio or 0.72) * a.h[0], a.dt, a.T or 12e-3, start=a.start, case=a.case)
+            o = pulse(fam, a.k[0], a.h[0], (a.ratio or 0.72) * a.h[0], a.dt or 1e-4, a.T or 12e-3, start=a.start,
+                      case=a.case)
             if a.out:
                 base = a.out[:-4] if a.out.endswith(".mat") else a.out
                 save_mat(base + ("" if len(a.family) == 1 else f"_{fam}") + ".mat", o)
