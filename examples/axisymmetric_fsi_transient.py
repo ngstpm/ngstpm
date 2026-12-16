@@ -791,7 +791,15 @@ def steady_m0(family, k, hF, hnear, Re=50.0, pin=None, dt=2.0, t_ramp=6.0, tol=1
     fluid velocity dofs) after the ramp. Returns a dict: Re (realised), U_mean, the reattachment point
     and separation (deshpande_stenosis.crossings of tau_w, in radii from the throat), Delta p/(rho U^2)
     between the taps -+16 R at r = R/2, the deviation of w(z = -5 R, r) from Poiseuille, max |eta'| on
-    Sigma, the history of the relative change, steps, wall time, RSS, the final state U."""
+    Sigma, the history of the relative change, steps, wall time, RSS, the final state U.
+
+    Observed (k = 2, h_F = 0.25, 0.05 on z in (-1, 4), 2026-12-16; Taylor-Hood at the same Re, h_near
+    0.025 R): reattachment and Delta p within 0.07 % at Re 50, 0.45 % at Re 100 (0.03 % fitted with
+    h_near 0.035), both families, in 19 / 25 steps. Fitted: max |eta'| on Sigma -> 1e-12. Interpolating:
+    the fluid converges but the wall never stops: a steady, mostly axial eta' (max 0.012 / 0.030 at
+    Re 50 / 100, 0.7 % / 0.8 % of U_mean; 0.12 at h_near 0.1, i.e. ~h^3.4), eta and sigma_S growing
+    linearly in t; absent in the straight tube (delta = 0), so it comes from the curved part of Sigma
+    (paths of nonzero length): the drift of step 3 (module docstring), which never saturates."""
     import time as clock
     from deshpande_stenosis import TAPS, crossings
     from fsi_transient import rss_mb

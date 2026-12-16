@@ -53,3 +53,16 @@ def test_stenosis_smoke():
     assert abs(o["p_axis"][0][0] - 0.25 * 1.333e4) < 0.01 * 1.333e4, o["p_axis"][0][0]
     assert o["wss"][0].min() > 0 and np.all(np.isnan(o["rec"][0])), (o["wss"][0].min(), o["rec"][0])
     assert np.all(np.diff(o["S"]) > 0), o["S"]
+
+
+def test_steady_m0():
+    """The steady limit (--case steady-m0), fitted, k = 2, h_F = 0.5 (0.2 on the zone), dt = 5: steady
+    in 13 steps (~30 s), eta' -> 0, Poiseuille at z = -5 R, Re 50.28; reattachment 3.056 R and
+    Delta p/(rho U^2) 18.03 against the Taylor-Hood M0 values 3.073 and 18.27 at Re = 50 (1 % low at
+    this h; -0.05 % and -0.04 % at h_near 0.05 against Taylor-Hood at the same Re, step4_report.md)."""
+    o = tr.steady_m0("fitted", 2, 0.5, 0.2, Re=50.0, dt=5.0, t_ramp=5.0, tol=1e-6, log=lambda *a: None)
+    rel, vS = o["hist"][-1, 1], o["hist"][-1, 2]
+    assert o["steps"] < 20 and rel < 1e-6 and vS < 1e-6 * o["U_mean"], o["hist"]
+    assert o["poiseuille_dev"] < 1e-4
+    assert abs(o["Re"] - 50) < 1.0
+    assert abs(o["reatt"] / 3.073 - 1) < 0.03 and abs(o["dp"] / 18.27 - 1) < 0.03, (o["reatt"], o["dp"])
