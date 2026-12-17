@@ -124,7 +124,7 @@ if __name__ == "__main__":
     p.add_argument("--prune", action="store_true", help="prune D_h (MATLAB rules)")
     p.add_argument("--neumann", choices=("extrapolated", "extended"), default="extrapolated",
                    help="closure of the traction condition (default extrapolated)")
-    p.add_argument("--allow-folds", action="store_true", help="extended: solve on folded gap regions")
+    p.add_argument("--allow-folds", action="store_true", help="extended: solve despite a FAIL of the guard (folds are only a WARN)")
     a = parse(p)
     if a.k is None:
         # one process per case, within 2 GB each (k = 1 at h = 0.025: about 2.2 GB)

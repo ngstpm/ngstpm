@@ -235,14 +235,14 @@ def test_6_normal_and_extrapolate_raise(setup):
         a += u.Extrapolate() * v * X.dgap
 
 
-def test_7_a_fold_raises_at_measure_creation_unless_allowed():
+def test_7_a_fold_does_not_stop_measure_creation():
+    """A fold is a WARN: the measures are created without allow_folds."""
     mesh = background_mesh(0.2)
     inner = deep(mesh, unfitted_domain(mesh, level_set("flower", 0.6))[0], 2)      # as test_extended_geometry::test_5
     X = extended_elements(paths(mesh, inner, "flower", "closest", 0.6), order=1, pieces=2)
+    assert X.check().verdict == "WARN" and X.check().folded
     for measure in ("dgap", "dx"):
-        with pytest.raises(RuntimeError, match="fold"):
-            getattr(X, measure)
-    X = extended_elements(paths(mesh, inner, "flower", "closest", 0.6), order=1, pieces=2, allow_folds=True)
+        getattr(X, measure)
     gap = sum(X.gap_quad(i)[1].sum() for i in range(len(X.facet_nr)))
     assert abs(Integrate(CF(1) * X.dgap, mesh) - gap) < 1e-13
 

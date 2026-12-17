@@ -265,12 +265,14 @@ python examples/stokes_stress_tpm_neumann.py --k 2 --h 0.1 0.05 --neumann extend
 
 The guard. `X.check()` returns a `GuardReport` with the verdict `"PASS"`,
 `"WARN"` or `"FAIL"` and the reasons (`report.fail`, `report.warn`). FAIL
-means a folded gap region (a gap Jacobian <= 0 at a quadrature point), a vertex
-of `Gamma_h` with a number of facets other than two, or an element with all its
-facets on `Gamma_h`. The measures `X.dx`, `X.dgap`, `X.dF`, `X.dGamma` and `X.dS`
-raise on FAIL, unless you pass `allow_folds=True`. WARN (a deep gap on a curved
-boundary, `Gamma_F` far from `Gamma`, normals of `Gamma_F` and `Gamma` that
-differ) is reported and does not stop.
+means a vertex of `Gamma_h` with a number of facets other than two, or an
+element with all its facets on `Gamma_h`. The measures `X.dx`, `X.dgap`, `X.dF`,
+`X.dGamma` and `X.dS` raise on FAIL, unless you pass `allow_folds=True`. WARN
+(a folded gap region, i.e. a gap Jacobian <= 0 at a quadrature point, listed in
+`report.folded`; a deep gap on a curved boundary; `Gamma_F` far from `Gamma`;
+normals of `Gamma_F` and `Gamma` that differ) is reported and does not stop.
+Folds occur on coarse meshes where `Gamma` crosses `Gamma_h`; there the method is
+usually still well conditioned, but refine if the results look wrong.
 
 Cost and data:
 

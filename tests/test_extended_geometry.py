@@ -163,15 +163,15 @@ def test_4b_non_triangular_elements_raise():
         extended_elements(paths(qm, inner, "circle", "quasi-normal"), order=1)
 
 
-def test_5_require_valid_raises_on_a_fold_unless_allowed():
+def test_5_a_fold_is_a_warning():
+    """A folded gap region is a WARN (fold listed first, diagnostics kept); require_valid() passes."""
     mesh = background_mesh(0.2)
     inner = deep(mesh, unfitted_domain(mesh, level_set("flower", 0.6))[0], 2)      # s2|deep2|flower|1|0.2|0.600
     X = extended_elements(paths(mesh, inner, "flower", "closest", 0.6), order=1, pieces=2)
     r = X.check()
-    assert r.verdict == "FAIL" and r.folded and r.jmin <= 0 and r.fail[0].startswith("fold")
-    with pytest.raises(RuntimeError, match="fold"):
-        X.require_valid()
-    extended_elements(paths(mesh, inner, "flower", "closest", 0.6), order=1, pieces=2, allow_folds=True).require_valid()
+    assert r.verdict == "WARN" and not r.fail and r.folded and r.jmin <= 0 and 0 < r.fold_frac < 1
+    assert r.warn[0].startswith("fold")
+    X.require_valid()
 
 
 # ------------------------------------------- guard: the prototype's verdicts ----
@@ -240,7 +240,10 @@ def parse(key):
 def test_6_guard_verdicts_match_the_prototype():
     """118 meshes of the prototype's guard study (every verdict, notched meshes
     carve1x*): the same verdict, and no mesh with a gap Jacobian <= 0 passes.
-    Closest-point paths and two pieces per facet, as in the prototype."""
+    Closest-point paths and two pieces per facet, as in the prototype. The
+    prototype's FAILs all have folds (nfold > 0); a fold is now a WARN, so a stored
+    FAIL is expected as WARN, or as FAIL for a topology reason only (notched
+    meshes), with the same folded facets."""
     data = json.loads((Path(__file__).parent / "data" / "ext_guard_sample.json").read_text())["meshes"]
     meshes, wrong, seen = {}, [], set()
     for key in sorted(data, key=lambda k: -parse(k)[2]):
@@ -253,8 +256,11 @@ def test_6_guard_verdicts_match_the_prototype():
         r = extended_elements(paths(mesh, inner, g, "closest", R_), order=k, pieces=2).check()
         ref = data[key]
         seen.add(ref["verdict"])
+        assert ref["verdict"] != "FAIL" or ref["nfold"] > 0
+        expected = {"WARN", "FAIL"} if ref["verdict"] == "FAIL" else {ref["verdict"]}
         assert r.nfacet == ref["nF"], f"{key}: the element set differs from the prototype's"
-        if r.verdict != ref["verdict"] or len(r.folded) != ref["nfold"]:
-            wrong.append((key, r.verdict, ref["verdict"], len(r.folded), ref["nfold"]))
+        if (r.verdict not in expected or len(r.folded) != ref["nfold"]
+                or any(f.startswith("fold") for f in r.fail) or (r.folded and not r.warn[0].startswith("fold"))):
+            wrong.append((key, r.verdict, expected, len(r.folded), ref["nfold"], r.fail))
     assert seen == {"PASS", "WARN", "FAIL"}
     assert not wrong, wrong
