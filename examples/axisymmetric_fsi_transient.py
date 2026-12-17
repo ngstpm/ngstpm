@@ -783,7 +783,7 @@ def m0_inlet_pressure(Re, P=M0):
 
 
 def steady_m0(family, k, hF, hnear, Re=50.0, pin=None, dt=2.0, t_ramp=6.0, tol=1e-8, maxsteps=200, ratio=0.72,
-              extrapolate=False, newmark=(0.5625, 1.0), P=M0, St=M0_STENOSIS, log=print):
+              extrapolate=False, newmark=(0.5625, 1.0), P=M0, St=M0_STENOSIS, log=print, coupling="standard"):
     """March the coupled transient (Oseen steps, Newmark solid) from rest to steady state under the
     inlet pressure pin (default m0_inlet_pressure(Re)), backward Euler in the fluid at every step,
     beta = u^n (extrapolate False) and the dissipative Newmark (9/16, 1) in the solid (the average
@@ -812,7 +812,8 @@ def steady_m0(family, k, hF, hnear, Re=50.0, pin=None, dt=2.0, t_ramp=6.0, tol=1
     zero = CF((0, 0))
     r = Transient(meshes, k, mat, zero, zero, lambda X, Y: zero, None, dt, dirF="", neuF="inlet",
                   gNF=CF((p_in, 0)), fixF={"inlet": 1, "outlet": 1}, dirS="ends", neuS="outer",
-                  convect=True, extrapolate=extrapolate, newmark=newmark, levelset=stenosis_levelset(P, St))
+                  convect=True, extrapolate=extrapolate, newmark=newmark, levelset=stenosis_levelset(P, St),
+                  **({} if coupling == "standard" else {"coupling": coupling}))
     A = r.A
     t_setup = clock.time() - t0
     log(f"steady-m0 {family}, k = {k}, h_F = {hF} (near {hnear}), h_S = {ratio} h_F, dt = {dt}, t_ramp = {t_ramp}, "
@@ -909,6 +910,9 @@ if __name__ == "__main__":
                     "trailing .mat in OUT is optional)")
     ap.add_argument("--geometry", choices=("step2", "stenosis"), default="step2", help="rates: the geometry")
     ap.add_argument("--convect", action="store_true", help="rates: Navier-Stokes (Oseen steps)")
+    ap.add_argument("--coupling", choices=("standard", "swapped"), default="standard",
+                    help="steady-m0, interpolating: rows of Sigma (axisymmetric_fsi.assemble); swapped: kinematic on "
+                         "Gamma_h^F, traction on Gamma_h^S (opt-in)")
     ap.add_argument("--threads", type=int, default=1, help="NGSolve TaskManager threads (assembly; the "
                     "interface coupling blocks of the interpolating family stay serial)")
     a = ap.parse_args()
@@ -919,7 +923,7 @@ if __name__ == "__main__":
         for fam in a.family:
             for Re in a.Re:
                 o = steady_m0(fam, a.k[0], a.h[0], a.hnear or a.h[0], Re, a.pin, a.dt or 2.0, a.t_ramp,
-                              ratio=a.ratio or 0.72)
+                              ratio=a.ratio or 0.72, coupling=a.coupling if fam == "interpolating" else "standard")
                 if a.out:
                     base = a.out[:-4] if a.out.endswith(".mat") else a.out
                     save_mat(f"{base}_{fam}_Re{Re:g}.mat", o)

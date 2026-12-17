@@ -66,3 +66,16 @@ def test_steady_m0():
     assert o["poiseuille_dev"] < 1e-4
     assert abs(o["Re"] - 50) < 1.0
     assert abs(o["reatt"] / 3.073 - 1) < 0.03 and abs(o["dp"] / 18.27 - 1) < 0.03, (o["reatt"], o["dp"])
+
+
+def test_steady_m0_interpolating_swapped_rows_stop_the_wall():
+    """Interpolating meshes, coupling="swapped" (kinematic row on Gamma_h^F, traction row on Gamma_h^S;
+    opt-in): the wall stops (eta' -> 0) as on the fitted mesh, where the standard rows drift
+    (step4_report.md, "Diagnosis of the drift"). k = 2, h_F = 0.5 (0.2 on the zone), dt = 5. At this h the
+    interpolating outputs are coarse: reattachment 3.329 R (+8 %), Delta p/(rho U^2) 19.27 (+5 %) against the
+    Taylor-Hood 3.073, 18.27; within 0.03 % of the standard rows at h_near 0.05 (step4_report.md)."""
+    o = tr.steady_m0("interpolating", 2, 0.5, 0.2, Re=50.0, dt=5.0, t_ramp=5.0, tol=1e-6, log=lambda *a: None,
+                     coupling="swapped")
+    rel, vS = o["hist"][-1, 1], o["hist"][-1, 2]
+    assert o["steps"] < 25 and rel < 1e-6 and vS < 1e-6 * o["U_mean"], o["hist"]
+    assert abs(o["reatt"] / 3.073 - 1) < 0.1 and abs(o["dp"] / 18.27 - 1) < 0.1, (o["reatt"], o["dp"])
