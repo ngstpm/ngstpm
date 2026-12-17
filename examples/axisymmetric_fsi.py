@@ -155,7 +155,7 @@ def _free(fes, tops, offsets, ranges, free):
 
 def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, beta=0.0, tau=1.0, muF=MU_F,
              transfer=True, dirF="inlet", neuF="outlet", dirS="ends", neuS="outer", fixF=None, tauF=None,
-             levelset=None, coupling="standard"):
+             levelset=None, coupling="swapped"):
     """The forms of the module docstring. meshes: (mesh,) (fitted, materials "fluid", "solid") or
     (mesh_F, mesh_S) (interpolating). g(X, Y): kinematic data at xbar; gS(X, Y): the stress jump
     sigma_S - sigma_F at xbar (2x2, meridian; None: g_nu = 0), g_nu = gS(xbar) n_S; dirF, dirS:
@@ -164,13 +164,15 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
     (its flux row is not free; component_bc.py), e.g. u_r on an inlet loaded by a normal traction.
     tauF: the fluid's tau (tau_F = tauF mu_F; None: tau; a Parameter for the Oseen steps of
     axisymmetric_fsi_transient.py, S = tauF mu_F); levelset(Z, Y): Sigma of the paths (None: phi).
-    coupling (interpolating only): "standard" (traction on Gamma_h^F, kinematic on Gamma_h^S, as above) or
-    "swapped" (opt-in, 2026-12-17): the kinematic row is the equation of uhat_F on Gamma_h^F and the
-    traction row, sigma_S n_S - tau_S (eta - etahat) - sP_F(xbar) nubar_S - tau_F (u_F - uhat_F)(x')
-    = g_nu at xbar = p_S.target, nubar_S = n_S, the equation of etahat on Gamma_h^S. With the standard
-    rows and h_S < h_F the steady coupled operator is singular (solid trace modes on Gamma_h^S that the
-    traction row, tested on the coarser fluid faces, does not see), which makes the steady march
-    drift; see HDG/reports/axisym-fsi/step4_report.md, "Diagnosis of the drift".
+    coupling (interpolating only): "swapped" (default since 2026-12-17, the placement of the CMAME
+    paper, (TC)): the kinematic row is the equation of uhat_F on Gamma_h^F and the traction row,
+    sigma_S n_S - tau_S (eta - etahat) - sP_F(xbar) nubar_S - tau_F (u_F - uhat_F)(x') = g_nu at
+    xbar = p_S.target, nubar_S = n_S, the equation of etahat on Gamma_h^S; "legacy": the rows of the
+    module docstring (traction on Gamma_h^F, kinematic on Gamma_h^S; MATLAB swap_transmission =
+    false), kept to reproduce results before 2026-12-17. With the legacy rows the steady march
+    drifts on curved Sigma (the solid stabilisation at x' cancels the extrapolated solid stress for
+    modes the solid sees as large tractions); see HDG/reports/axisym-fsi/step4_report.md,
+    "Diagnosis of the drift".
     Returns a SimpleNamespace: fes, lhs (condensed), rhs, trial, test, DF, DS, mF, mS, I (the
     Interface; None: fitted), sizes (the fluid and solid dof blocks, fluid first), free, gfu, and
     kin = (the solid term T(etahat) mu_S r of the kinematic row, its measure): with alpha_S it is
@@ -221,22 +223,25 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
             rhs += -gS(x, y) * n * muhF * R * bF
         ubF, ubS, dK, xbar = uhat, etahat, bS, (x, y)
     elif coupling == "swapped":
-        if not transfer:
-            raise ValueError("coupling='swapped' needs transfer=True")
-        # Gamma_h^S, traction: sigma_S n_S + sigma_F n_F = g_nu at xbar_S, nubar_S = n_S = -n_F
-        xbS, nuS = pS.target, pS.target_normal
-        tS = sPS.Extrapolate(xbS) * nuS - tau * muS * (eta_ - etahat)
-        tF = -sPF.Extrapolate(xbS) * nuS - tauF * muF * (u.Extrapolate() - uhat.Extrapolate())
+        # Gamma_h^S, traction: sigma_S n_S + sigma_F n_F = g_nu at xbar_S, nuS = n_S = -n_F
+        # (target_normal is the normal of Sigma from {phi < 0} (fluid) to {phi > 0}, i.e. n_F)
+        xbS, nuS = pS.target, -pS.target_normal
+        evS = (lambda q: q.Extrapolate(xbS)) if transfer else (lambda q: q.Extrapolate())
+        tS = evS(sPS) * nuS - tau * muS * (eta_ - etahat)
+        tF = -evS(sPF) * nuS - tauF * muF * (u.Extrapolate() - uhat.Extrapolate())
         lhs += (tS + tF) * muhS * R * dS
         if gS is not None:
             rhs += gS(*xbS) * nuS * muhS * R * dS
         # Gamma_h^F, kinematic: u_F - alpha_S eta = g at xbar_F
-        ubF = uhat.Transfer(pF, gradient=compliance(stress(sPF, wF), sF, INF, muF)[0] + skew(gamF))
-        ubS = etahat.Transfer(pS, gradient=compliance(stress(sPS, wS), sS, lamS, muS)[0] + skew(gamS))
+        if transfer:
+            ubF = uhat.Transfer(pF, gradient=compliance(stress(sPF, wF), sF, INF, muF)[0] + skew(gamF))
+            ubS = etahat.Transfer(pS, gradient=compliance(stress(sPS, wS), sS, lamS, muS)[0] + skew(gamS))
+        else:
+            ubF, ubS = uhat.Extrapolate(), etahat.Extrapolate()
         lhs += (ubF - alpha * ubS) * muhF * R * dF
         rhs += g(*pF.target) * muhF * R * dF
         kin = (ubS * muhF * R, dF)
-    else:
+    elif coupling == "legacy":
         # Gamma_h^F, traction: sigma_F n_F + sigma_S n_S = g_nu at xbar, nubar = n_F = -n_S
         xbar, nubar = pF.target, pF.target_normal
         ev = (lambda q: q.Extrapolate(xbar)) if transfer else (lambda q: q.Extrapolate())
@@ -252,6 +257,8 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
         else:
             ubF, ubS = uhat.Extrapolate(), etahat.Extrapolate()
         dK, xbar = dS, pS.target
+    else:
+        raise ValueError(f"coupling must be 'swapped' or 'legacy', not {coupling!r}")
     if coupling != "swapped" or len(meshes) == 1:
         lhs += (ubF - alpha * ubS) * muhS * R * dK
         rhs += g(*xbar) * muhS * R * dK
