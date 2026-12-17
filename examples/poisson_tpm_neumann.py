@@ -20,8 +20,9 @@ the extended elements, and the traces on Gamma_F (the image of the facet on
 Gamma) and on the sides (the paths from the vertices of Gamma_h) are
 eliminated in closed form; the facet unknowns on Gamma_h are unused, the
 (q, u) unknowns of the extended elements stay in the condensed system. f must
-be defined in the gap. A geometric guard (X.check()) refuses folded gap
-regions unless allow_folds=True and prints its warnings. Order k+1 for q and u.
+be defined in the gap. A geometric guard (X.check()) prints its warnings
+(folded gap regions among them) and refuses the FAILs (vertex topology)
+unless allow_folds=True. Order k+1 for q and u.
 """
 
 from math import log2

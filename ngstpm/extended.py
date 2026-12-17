@@ -74,7 +74,9 @@ def extended_elements(p, order, geometry_order=None, pieces=1, allow_folds=False
     within O(h^(m+1)) of Gamma.
 
     allow_folds: stored; require_valid() (called by the measures) raises on a
-    FAIL of check() unless it is True. Folded gap regions make the method fail.
+    FAIL of check() unless it is True. A folded gap region is a WARN, not a FAIL
+    (on coarse meshes the method stays well conditioned on most folds); the name
+    of the option is kept.
     """
     return ExtendedElements(p, order, geometry_order, pieces, allow_folds)
 
@@ -96,7 +98,7 @@ class ExtendedElements:
                fb (their facet indices); vertices whose two facets have the same owner,
                paths of zero length, and vertices with a number of facets of Gamma_h
                other than two (reachable only with allow_folds=True: the guard FAILs
-               on them) have no side.
+               on such vertices) have no side.
     """
 
     def __init__(self, p, order, geometry_order=None, pieces=1, allow_folds=False):
@@ -438,10 +440,12 @@ class ExtendedElements:
     def check(self):
         """GuardReport (verdict "PASS" | "WARN" | "FAIL", with its reasons).
 
-        FAIL: a gap Jacobian <= 0 at a gap quadrature point (fold); a vertex of
-        Gamma_h with a number of facets of Gamma_h other than two (also where
-        Gamma_h meets the mesh boundary); an element with all its facets on Gamma_h.
-        WARN: depth * kappa > 0.5 (depth: the largest gap |X_F - x| at the facet
+        FAIL: a vertex of Gamma_h with a number of facets of Gamma_h other than
+        two (also where Gamma_h meets the mesh boundary); an element with all its
+        facets on Gamma_h.
+        WARN: a gap Jacobian <= 0 at a gap quadrature point (fold; listed first,
+        with .folded, .jmin and .fold_frac: refine the mesh near those facets);
+        depth * kappa > 0.5 (depth: the largest gap |X_F - x| at the facet
         rule points; kappa: the largest curvature of the curves X_F there, a
         substitute for the curvature of Gamma); a point of Gamma_F farther than
         1e-3 h from Gamma (|phi| / |grad phi| for a level set); an angle above 5
@@ -509,7 +513,7 @@ class ExtendedElements:
         three = [int(K) for K in np.flatnonzero(nfac == 3)]
         fail, warn = [], []
         if folded:
-            fail.append(f"fold: a gap Jacobian <= 0 on {len(folded)} facets of Gamma_h (min J / max |J| = {jmin:.3g})")
+            warn.append(f"fold: a gap Jacobian <= 0 on {len(folded)} facets of Gamma_h (min J / max |J| = {jmin:.3g})")
         if bad_vertices:
             fail.append(f"vertex: {len(bad_vertices)} vertices of Gamma_h with a number of facets other than two")
         if three:

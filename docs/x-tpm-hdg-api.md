@@ -65,6 +65,9 @@ X.a(w), X.b(w)  # w on element a / b of the side: trial or test function, GridFu
 ```
 
 The measures raise on use when `X.check()` is FAIL, unless `allow_folds=True`.
+A fold (a gap Jacobian <= 0) is a WARN, not a FAIL; `.folded`, `.jmin`,
+`.fold_frac` keep the diagnostics. FAIL is the vertex topology only (a vertex of
+Gamma_h without two facets, an element with all facets on Gamma_h).
 
 How things are evaluated (no user action needed):
 

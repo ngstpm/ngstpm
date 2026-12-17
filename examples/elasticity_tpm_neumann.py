@@ -22,7 +22,8 @@ stress, matrix bubbles included, extended polynomially; f must be defined in the
 gap), the traces on Gamma_F and on the sides are eliminated in closed form (see
 extended_rows), the facet unknowns on Gamma_h are unused and the unknowns of the
 extended elements stay in the condensed system. full is ignored. A geometric guard
-(X.check()) refuses folded gap regions unless allow_folds=True and prints its
+(X.check()) prints its warnings (folded gap regions among them) and refuses its
+FAILs (vertex topology) unless allow_folds=True; it prints its
 warnings. Order k + 1 for sigma and u; the rotation loses about half an order on the
 extended elements.
 """
@@ -193,7 +194,7 @@ if __name__ == "__main__":
     p.add_argument("--full", action="store_true", help="extrapolate the whole stress (default: P_k part)")
     p.add_argument("--neumann", choices=("extrapolated", "extended"), default="extrapolated",
                    help="closure of the traction condition (default extrapolated)")
-    p.add_argument("--allow-folds", action="store_true", help="extended: solve on folded gap regions")
+    p.add_argument("--allow-folds", action="store_true", help="extended: solve despite a FAIL of the guard (folds are only a WARN)")
     a = parse(p)
     if a.k is None:
         # one process per case, within 2 GB each (k = 2 at h = 0.025 needs about 4 GB: not a default)

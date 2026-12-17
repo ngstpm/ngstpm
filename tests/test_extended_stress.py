@@ -312,22 +312,20 @@ def test_6_the_default_closure_is_unchanged():
 
 
 @pytest.mark.parametrize("problem", ["elasticity", "stokes"])
-def test_7_a_folded_mesh_raises_unless_allowed(monkeypatch, capsys, problem):
+def test_7_a_folded_mesh_warns_and_solves(monkeypatch, capsys, problem):
     """Flower, h = 0.2, k = 1, D_h with two layers of boundary elements removed (as
-    tests/test_extended_poisson.py::test_10): the guard FAILs (fold); neumann="extended"
-    raises, with allow_folds=True it solves and prints the report."""
+    tests/test_extended_poisson.py::test_10): the guard WARNs (fold); neumann="extended"
+    prints the report and solves."""
     mesh, phi = background_mesh(0.2), level_set("flower", R)
     module = en if problem == "elasticity" else sn
     carved = deep(mesh, module.unfitted_domain(mesh, phi)[0], 2)
     monkeypatch.setattr(module, "unfitted_domain", lambda mesh, phi: (carved,))
     run = (lambda **kw: elasticity(mesh, 1, patch_elasticity(1), phi, neumann="extended", **kw)) \
         if problem == "elasticity" else (lambda **kw: stokes(mesh, 1, *patch_stokes(1), phi, neumann="extended", **kw))
-    with pytest.raises(RuntimeError, match="fold"):
-        run()
     capsys.readouterr()
-    _, sol, _ = run(allow_folds=True)
+    _, sol, _ = run()
     out = capsys.readouterr().out
-    assert "FAIL: fold" in out and np.isfinite(sol[1].gfu.vec.FV().NumPy()).all()
+    assert "WARN: fold" in out and np.isfinite(sol[1].gfu.vec.FV().NumPy()).all()
 
 
 @pytest.mark.parametrize("problem", ["elasticity", "stokes"])

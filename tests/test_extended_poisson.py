@@ -307,9 +307,9 @@ def test_8_smallest_singular_value_over_a_window_of_radii(monkeypatch):
     """Flower, k = 2, h = 0.2, R in [0.575, 0.585]: sigma_min of the condensed matrix of the
     extended closure stays within a factor 2. The extrapolated closure is printed for
     contrast (nearly singular near R = 0.5792, plan section 7.1); not asserted.
-    At h = 0.2 the guard FAILs (a gap Jacobian changes sign on one facet, where Gamma
-    crosses Gamma_h) for R = 0.575, 0.5775, 0.58, 0.5825, 0.585 and WARNs (depth*kappa)
-    for the others; the scan runs with allow_folds=True, as the prototype's had no guard."""
+    At h = 0.2 the guard WARNs on a fold (a gap Jacobian changes sign on one facet, where
+    Gamma crosses Gamma_h) for R = 0.575, 0.5775, 0.58, 0.5825, 0.585 and on depth*kappa
+    for the others (a fold was a FAIL before 2026-12-17; allow_folds=True is kept)."""
     mesh = background_mesh(0.2)
     gN = lambda X, Y: CF((-pi * cos(pi * X) * cos(pi * Y), pi * sin(pi * X) * sin(pi * Y)))
     radii = (0.575, 0.5775, 0.579, 0.5792, 0.5795, 0.58, 0.5825, 0.585)
@@ -352,23 +352,20 @@ def test_9_the_default_closure_is_unchanged():
         pn.solve(mesh, 2, fex, uex, Q, disk, neumann="extend")
 
 
-def test_10_a_folded_mesh_raises_unless_allowed(monkeypatch, capsys):
+def test_10_a_folded_mesh_warns_and_solves(monkeypatch, capsys):
     """Flower, h = 0.2, k = 1, D_h with two layers of boundary elements removed (as
     tests/test_extended_geometry.py::test_5, here with the example's level-set paths): the
-    guard FAILs (fold); neumann="extended" raises, with allow_folds=True it solves and
-    prints the report."""
+    guard WARNs (fold); neumann="extended" prints the report and solves."""
     from test_extended_measures import deep
     mesh = background_mesh(0.2)
     phi = level_set("flower", R)
     carved = deep(mesh, unfitted_domain(mesh, phi)[0], 2)
     U, Q, F = patch_solution(1)
     monkeypatch.setattr(pn, "unfitted_domain", lambda mesh, phi: (carved,))
-    with pytest.raises(RuntimeError, match="fold"):
-        pn.solve(mesh, 1, F, U, Q, phi, neumann="extended")
     capsys.readouterr()
-    comps, inner = pn.solve(mesh, 1, F, U, Q, phi, neumann="extended", allow_folds=True)
+    comps, inner = pn.solve(mesh, 1, F, U, Q, phi, neumann="extended")
     out = capsys.readouterr().out
-    assert "FAIL: fold" in out and np.isfinite(comps[1].vec.FV().NumPy()).all()
+    assert "WARN: fold" in out and np.isfinite(comps[1].vec.FV().NumPy()).all()
 
 
 @pytest.mark.parametrize("data", ["gN", "f"])
