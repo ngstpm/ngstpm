@@ -385,7 +385,7 @@ COLUMNS = af.COLUMNS + ("S|v-vh|",)
 
 
 def run(family, k, hF, T, nsteps, mat=None, start="euler", transfer=True, ratio=0.7, init="elliptic",
-        geometry="step2", convect=False):
+        geometry="step2", convect=False, kinematic="fluid"):
     """From the exact state at t = 0, nsteps steps to T; the errors (COLUMNS) at T. init: the solid
     U, V, A from "elliptic" (Transient.elliptic with the exact eta, eta', eta'' and their static loads)
     or "l2" (L2 projections). geometry: "step2" (axisymmetric_fsi.py) or "stenosis" (the section
@@ -403,7 +403,7 @@ def run(family, k, hF, T, nsteps, mat=None, start="euler", transfer=True, ratio=
     d = manufactured(mat, convect)
     F0, S0 = d["exF"](0), d["exS"](0)
     r = Transient(meshes, k, mat, d["bF"], d["bS"], d["g"], d["gS"], T / nsteps, uD=F0[0], etaD=S0[0],
-                  transfer=transfer, convect=convect, gNF=d["gNF"], gNS=d["gNS"], **bc)
+                  transfer=transfer, convect=convect, gNF=d["gNF"], gNS=d["gNS"], kinematic=kinematic, **bc)
     t.Set(0.0)
     for vec, s in ((r.U, 0), (r.V, 1), (r.Acc, 2)):
         ex = d["exS"](s)
@@ -429,18 +429,20 @@ def run(family, k, hF, T, nsteps, mat=None, start="euler", transfer=True, ratio=
     return e, r
 
 
-def study(family, k, hs, T=None, start="euler", transfer=True, ratio=0.7, geometry="step2", convect=False):
+def study(family, k, hs, T=None, start="euler", transfer=True, ratio=0.7, geometry="step2", convect=False,
+          kinematic="fluid"):
     """EOC table, dt = h^((k+2)/2): T None: one step of that size; else ceil(T/dt) steps to T."""
     mode = "one step" if T is None else f"T = {T}"
     print(f"{family}, k = {k}, {mode}, dt = h^({k + 2}/2), start = {start}, h_S = {ratio} h_F, {geometry}"
-          + (", Oseen" if convect else ", Stokes") + ("" if transfer else ", no transfer"))
+          + (", Oseen" if convect else ", Stokes") + ("" if transfer else ", no transfer")
+          + ("" if family == "fitted" else f", kinematic row on the {kinematic} faces"))
     print(f"  {'h_F':>6}" + "".join(f"  {c:>9}  eoc " for c in COLUMNS) + "  steps")
     prev, out = None, []
     for h in hs:
         dt = h ** ((k + 2) / 2)
         N = 1 if T is None else int(np.ceil(T / dt - 1e-9))
         e, _ = run(family, k, h, dt if T is None else T, N, start=start, transfer=transfer, ratio=ratio,
-                   geometry=geometry, convect=convect)
+                   geometry=geometry, convect=convect, kinematic=kinematic)
         line = f"  {h:6.4f}"
         for j, ej in enumerate(e):
             rr = f"{log2(prev[1][j] / ej) / log2(prev[0] / h):4.2f}" if prev else "  - "
@@ -668,7 +670,7 @@ def locate(mesh, z, r, up, D=None):
 
 
 def pulse(family, k, hF, hS, dt=1e-4, T=12e-3, times=(4e-3, 8e-3, 12e-3), nz=201, start="euler", P=PULSE,
-          log=print, case="pulse"):
+          log=print, case="pulse", kinematic="fluid"):
     """March the pressure pulse; returns a dict with z, the axis pressure p_h(z, 0), the radial wall
     displacement eta_r on Sigma and on the mid-wall line (case "pulse": r = R + thick/2, Meddahi's
     Fig. 5 line; "stenosis": r = (r_S(z) + R + thick)/2) at the given times, the state vectors U
@@ -691,7 +693,7 @@ def pulse(family, k, hF, hS, dt=1e-4, T=12e-3, times=(4e-3, 8e-3, 12e-3), nz=201
     try:
         r = Transient(meshes, k, mat, zero, zero, lambda X, Y: zero, None, dt, dirF="", neuF="inlet",
                       gNF=CF((p_in, 0)), fixF={"inlet": 1, "outlet": 1}, dirS="ends", neuS="outer",
-                      convect=sten, **(dict(levelset=stenosis_levelset(P)) if sten else {}))
+                      convect=sten, kinematic=kinematic, **(dict(levelset=stenosis_levelset(P)) if sten else {}))
     finally:
         af.phi = phi_old
     A = r.A
@@ -783,7 +785,7 @@ def m0_inlet_pressure(Re, P=M0):
 
 
 def steady_m0(family, k, hF, hnear, Re=50.0, pin=None, dt=2.0, t_ramp=6.0, tol=1e-8, maxsteps=200, ratio=0.72,
-              extrapolate=False, newmark=(0.5625, 1.0), P=M0, St=M0_STENOSIS, log=print, coupling="swapped"):
+              extrapolate=False, newmark=(0.5625, 1.0), P=M0, St=M0_STENOSIS, log=print, kinematic="fluid"):
     """March the coupled transient (Oseen steps, Newmark solid) from rest to steady state under the
     inlet pressure pin (default m0_inlet_pressure(Re)), backward Euler in the fluid at every step,
     beta = u^n (extrapolate False) and the dissipative Newmark (9/16, 1) in the solid (the average
@@ -813,7 +815,7 @@ def steady_m0(family, k, hF, hnear, Re=50.0, pin=None, dt=2.0, t_ramp=6.0, tol=1
     r = Transient(meshes, k, mat, zero, zero, lambda X, Y: zero, None, dt, dirF="", neuF="inlet",
                   gNF=CF((p_in, 0)), fixF={"inlet": 1, "outlet": 1}, dirS="ends", neuS="outer",
                   convect=True, extrapolate=extrapolate, newmark=newmark, levelset=stenosis_levelset(P, St),
-                  coupling=coupling)
+                  kinematic=kinematic)
     A = r.A
     t_setup = clock.time() - t0
     log(f"steady-m0 {family}, k = {k}, h_F = {hF} (near {hnear}), h_S = {ratio} h_F, dt = {dt}, t_ramp = {t_ramp}, "
@@ -910,9 +912,9 @@ if __name__ == "__main__":
                     "trailing .mat in OUT is optional)")
     ap.add_argument("--geometry", choices=("step2", "stenosis"), default="step2", help="rates: the geometry")
     ap.add_argument("--convect", action="store_true", help="rates: Navier-Stokes (Oseen steps)")
-    ap.add_argument("--coupling", choices=("swapped", "legacy"), default="swapped",
-                    help="steady-m0, interpolating: rows of Sigma (axisymmetric_fsi.assemble); swapped (default): kinematic "
-                         "on Gamma_h^F, traction on Gamma_h^S; legacy: the rows before 2026-12-17")
+    ap.add_argument("--kinematic", choices=("fluid", "solid"), default="fluid",
+                    help="interpolating: the faces that test the kinematic row (axisymmetric_fsi.assemble); "
+                         "fluid (default; traction on Gamma_h^S) or solid (the rows before 2026-12-17)")
     ap.add_argument("--threads", type=int, default=1, help="NGSolve TaskManager threads (assembly; the "
                     "interface coupling blocks of the interpolating family stay serial)")
     a = ap.parse_args()
@@ -923,18 +925,19 @@ if __name__ == "__main__":
         for fam in a.family:
             for Re in a.Re:
                 o = steady_m0(fam, a.k[0], a.h[0], a.hnear or a.h[0], Re, a.pin, a.dt or 2.0, a.t_ramp,
-                              ratio=a.ratio or 0.72, coupling=a.coupling)
+                              ratio=a.ratio or 0.72, kinematic=a.kinematic)
                 if a.out:
                     base = a.out[:-4] if a.out.endswith(".mat") else a.out
                     save_mat(f"{base}_{fam}_Re{Re:g}.mat", o)
     elif a.case == "rates":
         for fam in a.family:
             for k in a.k:
-                study(fam, k, a.h, a.T, a.start, ratio=a.ratio or 0.7, geometry=a.geometry, convect=a.convect)
+                study(fam, k, a.h, a.T, a.start, ratio=a.ratio or 0.7, geometry=a.geometry, convect=a.convect,
+                      kinematic=a.kinematic)
     else:
         for fam in a.family:
             o = pulse(fam, a.k[0], a.h[0], (a.ratio or 0.72) * a.h[0], a.dt or 1e-4, a.T or 12e-3, start=a.start,
-                      case=a.case)
+                      case=a.case, kinematic=a.kinematic)
             if a.out:
                 base = a.out[:-4] if a.out.endswith(".mat") else a.out
                 save_mat(base + ("" if len(a.family) == 1 else f"_{fam}") + ".mat", o)

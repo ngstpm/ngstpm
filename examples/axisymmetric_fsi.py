@@ -155,7 +155,7 @@ def _free(fes, tops, offsets, ranges, free):
 
 def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, beta=0.0, tau=1.0, muF=MU_F,
              transfer=True, dirF="inlet", neuF="outlet", dirS="ends", neuS="outer", fixF=None, tauF=None,
-             levelset=None, coupling="swapped"):
+             levelset=None, kinematic="fluid"):
     """The forms of the module docstring. meshes: (mesh,) (fitted, materials "fluid", "solid") or
     (mesh_F, mesh_S) (interpolating). g(X, Y): kinematic data at xbar; gS(X, Y): the stress jump
     sigma_S - sigma_F at xbar (2x2, meridian; None: g_nu = 0), g_nu = gS(xbar) n_S; dirF, dirS:
@@ -164,12 +164,13 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
     (its flux row is not free; component_bc.py), e.g. u_r on an inlet loaded by a normal traction.
     tauF: the fluid's tau (tau_F = tauF mu_F; None: tau; a Parameter for the Oseen steps of
     axisymmetric_fsi_transient.py, S = tauF mu_F); levelset(Z, Y): Sigma of the paths (None: phi).
-    coupling (interpolating only): "swapped" (default since 2026-12-17, the placement of the CMAME
-    paper, (TC)): the kinematic row is the equation of uhat_F on Gamma_h^F and the traction row,
+    kinematic (interpolating only): the faces that test the kinematic row. "fluid" (default since
+    2026-12-17, the placement of the CMAME paper, (TC)): the kinematic row is the equation of uhat_F
+    on Gamma_h^F and the traction row,
     sigma_S n_S - tau_S (eta - etahat) - sP_F(xbar) nubar_S - tau_F (u_F - uhat_F)(x') = g_nu at
-    xbar = p_S.target, nubar_S = n_S, the equation of etahat on Gamma_h^S; "legacy": the rows of the
+    xbar = p_S.target, nubar_S = n_S, the equation of etahat on Gamma_h^S; "solid": the rows of the
     module docstring (traction on Gamma_h^F, kinematic on Gamma_h^S; MATLAB swap_transmission =
-    false), kept to reproduce results before 2026-12-17. With the legacy rows the steady march
+    false), the rows before 2026-12-17. With the kinematic row on the solid faces the steady march
     drifts on curved Sigma (the solid stabilisation at x' cancels the extrapolated solid stress for
     modes the solid sees as large tractions); see HDG/reports/axisym-fsi/step4_report.md,
     "Diagnosis of the drift".
@@ -222,7 +223,7 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
         if gS is not None:                                            # g_nu = (sigma_S - sigma_F) n_S, n_S = -n_F
             rhs += -gS(x, y) * n * muhF * R * bF
         ubF, ubS, dK, xbar = uhat, etahat, bS, (x, y)
-    elif coupling == "swapped":
+    elif kinematic == "fluid":
         # Gamma_h^S, traction: sigma_S n_S + sigma_F n_F = g_nu at xbar_S, nuS = n_S = -n_F
         # (target_normal is the normal of Sigma from {phi < 0} (fluid) to {phi > 0}, i.e. n_F)
         xbS, nuS = pS.target, -pS.target_normal
@@ -241,7 +242,7 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
         lhs += (ubF - alpha * ubS) * muhF * R * dF
         rhs += g(*pF.target) * muhF * R * dF
         kin = (ubS * muhF * R, dF)
-    elif coupling == "legacy":
+    elif kinematic == "solid":
         # Gamma_h^F, traction: sigma_F n_F + sigma_S n_S = g_nu at xbar, nubar = n_F = -n_S
         xbar, nubar = pF.target, pF.target_normal
         ev = (lambda q: q.Extrapolate(xbar)) if transfer else (lambda q: q.Extrapolate())
@@ -258,8 +259,8 @@ def assemble(meshes, order, lamS, muS, fF, fS, g, gS, gNF, gNS, alpha=ALPHA, bet
             ubF, ubS = uhat.Extrapolate(), etahat.Extrapolate()
         dK, xbar = dS, pS.target
     else:
-        raise ValueError(f"coupling must be 'swapped' or 'legacy', not {coupling!r}")
-    if coupling != "swapped" or len(meshes) == 1:
+        raise ValueError(f"kinematic must be 'fluid' or 'solid', not {kinematic!r}")
+    if kinematic != "fluid" or len(meshes) == 1:
         lhs += (ubF - alpha * ubS) * muhS * R * dK
         rhs += g(*xbar) * muhS * R * dK
         kin = (ubS * muhS * R, dK)
