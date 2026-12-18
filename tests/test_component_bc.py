@@ -121,6 +121,13 @@ def test_fsi_patch(k):
     assert ell == [0.0, 0.0]
 
 
+# datum="post" (eta* in the kinematic row): exact on the same polynomial data.
+@pytest.mark.parametrize("k", [1, 2])
+def test_fsi_patch_post_datum(k):
+    e, mean, _, _ = two_layer_errors(0.3, k, *POLY_F[k], POLY_U[k], datum="post")
+    assert max(e) < 1e-9 and abs(mean) < 1e-11
+
+
 # Observed EOC at alpha = 1000, maxh 0.1 -> 0.05 (fluid sigma, p, u, gamma, |Pu-uh^|, u*; solid
 # sigma, eta, gamma, |Pe-eh^|, eta*):
 #   k = 1: 2.81 2.82 3.10 2.83 3.10 3.10;  2.05 1.98 2.15 3.12 3.11

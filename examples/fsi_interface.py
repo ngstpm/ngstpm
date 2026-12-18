@@ -87,7 +87,7 @@ def solve(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, gF, alpha=ALP
     2026-12-17, MATLAB's default). With "fluid" the kinematic row sets uhat_F = g + alpha_S T(etahat),
     which multiplies the solid trace error by alpha_S: at alpha_S = 1000 with an O(1) eta (this
     module's manufactured problem) use "solid" (tests/test_fsi_interface.py).
-    datum (kinematic="fluid" only; opt-in prototype, 2026-12-18): the solid displacement in the
+    datum (kinematic="fluid" only; option, default "trace", 2026-12-18): the solid displacement in the
     kinematic row. "trace": etahat.Transfer(p_S), whose element-scale roughness the fluid feels
     as an H^(1/2) datum (snapped, alpha_S = 1: sigma_F at order k + 1/2). "post": the
     post-processed eta* in P_(k+1) on D_h^S (grad eta* ~ A_S sigma_S + S(gamma_S) elementwise,

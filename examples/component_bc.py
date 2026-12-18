@@ -46,7 +46,7 @@ import elasticity as el
 import fsi_interface as fi
 import stokes_stress as st
 from elasticity import compliance, free_dofs, hdg_rows, postprocess, skew, solve_linear_system, spaces, stress
-from ngstpm import boundary_ds, interior_ds, pair, transfer_paths
+from ngstpm import boundary_ds, interior_ds, pair, restrict, transfer_paths
 
 DIRICHLET, NEUMANN = "dirichlet", "neumann"
 NONE = ""                       # a dirichlet pattern that matches no (named) boundary
@@ -141,7 +141,7 @@ def solve(mesh, order, lam, mu, f, table, g, gN=None, tau=1.0):
 
 
 def solve_fsi(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, bcF, bcS, alpha=1e3, tau=1.0,
-              full=True, kinematic="fluid"):
+              full=True, kinematic="fluid", datum="trace"):
     """fsi_interface.solve with component conditions on the outer faces: bcF = (table, g, gN)
     of the fluid trace, bcS = (table, g, gN) of the solid trace (g, gN as in solve). g(X, Y):
     the kinematic data, gS(X, Y): the stress jump sigma_S - sigma_F, at xbar. Fluid with the
@@ -154,27 +154,39 @@ def solve_fsi(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, bcF, bcS,
     (tests/test_component_bc.py::test_fsi_translation_mode).
     Returns the fluid (sigma_h, u_h, gamma_h, uhat_h, ustar_h), p_h, the solid
     (sigma_h, eta_h, gamma_h, etahat_h, etastar_h) and the paths (pF, pS).
-    kinematic: "fluid" (default) or "solid", as in fsi_interface.solve."""
+    kinematic: "fluid" (default) or "solid"; datum: "trace" (default) or "post" (the
+    post-processed eta* in the kinematic row, kinematic="fluid" only), as in fsi_interface.solve."""
     pF, pS = (transfer_paths(mesh, phi, D, order=order + 4) for D in (DF, DS))
     I = pair(pF, pS)                                                  # side 1: fluid, side 2: solid
     dF, dS = (I.ds(side=i, bonus_intorder=max(6, 2 * order)) for i in (1, 2))
 
     spF, spS = spaces(mesh, order, NONE, DF, split=True), spaces(mesh, order, NONE, DS)
     fes = spF[0] * spS[0]
+    if datum == "post":
+        if kinematic != "fluid":
+            raise ValueError("datum='post' needs kinematic='fluid'")
+        fes = fes * restrict(VectorL2(mesh, order=order + 1), DS) * restrict(VectorL2(mesh, order=0), DS)
+    elif datum != "trace":
+        raise ValueError(f"datum must be 'trace' or 'post', not {datum!r}")
     trial, test = fes.TnT()
     lhs = BilinearForm(fes, condense=True)
     rhs = LinearForm(fes)
     for tr, te, lam, mu, f, D, (table, _, gN) in ((trial[:8], test[:8], INF, muF, fF, DF, bcF),
-                                                  (trial[8:], test[8:], lamS, muS, fS, DS, bcS)):
+                                                  (trial[8:14], test[8:14], lamS, muS, fS, DS, bcS)):
         sigmahat_n = hdg_rows(lhs, rhs, tr, te, lam, mu, f, tau, D)
         lhs += sigmahat_n * te[5] * interior_ds(mesh, D)
         traction_rows(mesh, lhs, rhs, sigmahat_n, te[5], table, gN, D)
-    (sPF, wF1, wF2, uF, gamF, uhatF), (sPS, wS1, wS2, eta, gamS, etahat) = trial[:6], trial[8:]
+    (sPF, wF1, wF2, uF, gamF, uhatF), (sPS, wS1, wS2, eta, gamS, etahat) = trial[:6], trial[8:14]
 
     sF = stress(sPF, wF1, wF2) if full else sPF
     sS = stress(sPS, wS1, wS2) if full else sPS
     ubF = uhatF.Transfer(pF, gradient=compliance(sF, INF, muF) + skew(gamF))
     ubS = etahat.Transfer(pS, gradient=compliance(sS, lamS, muS) + skew(gamS))
+    if datum == "post":                     # eta*, as in fsi_interface.solve
+        es, m, w, r = trial[14], trial[15], test[14], test[15]
+        G = compliance(sS, lamS, muS) + skew(gamS)
+        lhs += (InnerProduct(grad(es) - G, grad(w)) + m * w + (es - eta) * r) * dx(definedonelements=DS)
+        ubS = es.Extrapolate(side=pS) + G.PathIntegral(pS)
     if kinematic == "fluid":
         # Gamma_h^S, traction:  sigma_S n_S + sigma_F n_F = g_nu  at xbar = p_S.target, n_S = -n_F
         xbar, nS = pS.target, pS.target_normal
@@ -268,7 +280,7 @@ def two_layer_mesh(maxh):
     return mesh, DF, ~DF
 
 
-def two_layer_errors(maxh, order, uF=None, pF=None, eta=None, alpha=1e3):
+def two_layer_errors(maxh, order, uF=None, pF=None, eta=None, alpha=1e3, datum="trace"):
     """Solve the steady FSI on two_layer_mesh(maxh) with the exact data of
     fsi_interface.problem (defaults U_F, P_F, ETA, nu_S = 0.3) and the tables TABLE_F, TABLE_S;
     returns the 11 columns and the mean of p - p_h of fsi_interface.side_errors, and the
@@ -280,7 +292,8 @@ def two_layer_errors(maxh, order, uF=None, pF=None, eta=None, alpha=1e3):
     mesh, DF, DS = two_layer_mesh(maxh)
     n = specialcf.normal(2)
     fluid, p_h, solid, paths = solve_fsi(mesh, order, PHI, DF, DS, fi.MU_F, lamS, muS, exF[2], exS[2], g, gS,
-                                         (TABLE_F, uF, exF[0] * n), (TABLE_S, eta, exS[0] * n), alpha=alpha)
+                                         (TABLE_F, uF, exF[0] * n), (TABLE_S, eta, exS[0] * n), alpha=alpha,
+                                         datum=datum)
     e, mean = fi.side_errors(mesh, fluid, p_h, solid, DF, DS, uF, pF, exF, eta, exS)
     ell = [path_length(mesh, P, D) for P, D in zip(paths, (DF, DS))]
     return e, mean, ell, (mesh, fluid, solid)
