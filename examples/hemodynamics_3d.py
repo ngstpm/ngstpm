@@ -33,9 +33,10 @@ interface faces (made global: the coupling rows read them) are condensed.
 Coupling (the rows of ngsolve-tpm coupling.py on ngstpm's pairing): the paths are the quasi-normal
 transfer paths of phi = |(y, z)| - R (fluid) and -phi (solid), radial segments x_i -> xbar;
 pair() builds the common subdivision of Sigma and I.points the rule of order 2k + 2 on its pieces,
-on the fluid faces (traction rows) and on the solid faces (kinematic rows), with the partner x'
-whose path ends at the same xbar. The uhat rows of the interface faces are replaced by, with
-nu = -e_r at xbar:
+on the fluid faces and on the solid faces, with the partner x' whose path ends at the same xbar.
+The uhat rows of the interface faces are replaced by, with nu = -e_r at xbar (kinematic="fluid",
+the default since 2026-12-17: traction tested on the solid faces, kinematic on the fluid faces;
+kinematic="solid": the faces named below, the placement of the figure's run):
 
   traction (fluid faces):   -sigma_F(xbar) nu - tau_F (u_F - uhat_F)(x_F)
                             + sigma_S(xbar) nu - tau_S (u_S - uhat_S)(x_S) = 0,
@@ -354,7 +355,10 @@ class Side:
 class TubeFSI:
     """The two sides, the coupling rows, one factorisation and the time loop (condensed)."""
 
-    def __init__(self, mF, mS, k, dt):
+    def __init__(self, mF, mS, k, dt, kinematic="fluid"):
+        if kinematic not in ("fluid", "solid"):
+            raise ValueError(f"kinematic must be 'fluid' or 'solid', not {kinematic!r}")
+        self.kinematic = kinematic
         self.time = Parameter(0.0)
         p_in = IfPos(T_MAX - self.time, 0.5 * P_MAX * (1 - cos(2 * pi * self.time / T_MAX)), 0.0)
         self.fluid, self.solid = Side(mF, k, MU_F, p_in=p_in), Side(mS, k, MU_S, LAM_S)
@@ -374,8 +378,11 @@ class TubeFSI:
         """Matrices of the traction rows (T1) and of the fluid / solid parts of the kinematic rows
         (T2F, T2S); D2 (the kinematic data on the points xbar, point-major) and E (the extended
         solid displacement uhat_S + TP_S at xbar); the fraction of each fluid face covered by the
-        pieces. Columns: fluid dofs, then solid dofs. The traction rows on the rule of the pieces of
-        the fluid faces, the kinematic rows on that of the solid faces (I.points, order 2k + 2)."""
+        pieces. Columns: fluid dofs, then solid dofs. kinematic "fluid" (default): the kinematic rows
+        tested on the fluid faces, the traction rows on the solid faces; "solid": the traction rows
+        on the rule of the pieces of the fluid faces, the kinematic rows on that of the solid faces
+        (I.points, order 2k + 2). The row expressions are the same (the traction row is the whole
+        jump, n_S = nu = -n_F); only the test faces change."""
         F, S = self.fluid, self.solid
         nF = self.fluid.fes.ndof
         n = nF + self.solid.fes.ndof
@@ -395,7 +402,8 @@ class TubeFSI:
 
         bnd = [{be.faces[0].nr: be.nr for be in side.mesh.Elements(BND)} for side in (F, S)]
         covered = dict.fromkeys([be for be, _ in F.faces], 0.0)
-        for i in (1, 2):                                      # traction (fluid), kinematic (solid)
+        trac = 2 if self.kinematic == "fluid" else 1         # the side whose faces test the traction
+        for i in (1, 2):
             P = self.I.points(i, 2 * self.k + 2)
             order = np.argsort(P.seg, kind="stable")
             for q in np.split(order, np.flatnonzero(np.diff(P.seg[order])) + 1):
@@ -409,23 +417,25 @@ class TubeFSI:
                 phiS, fdS, uhS = S.facet(beS, xS)
                 colsF, colsS = np.concatenate([LF, fdF]), nF + np.concatenate([LS, fdS])
                 if i == 1:
+                    covered[beF] += w.sum()
+                rowsF, rowsS = fdF.reshape(3, -1), nF + fdS.reshape(3, -1)
+                if i == trac:
                     # traction, n_F = -nu, n_S = nu
                     sigF, sigS = F.fields(KF, xbar)[0], S.fields(KS, xbar)[0]
                     uF, uS = F.fields(KF, xF)[1], S.fields(KS, xS)[1]
                     opF = np.concatenate([-np.einsum("qcjl,qj->qcl", sigF, nu) - F.mu * uF, F.mu * uhF], axis=2)
                     opS = np.concatenate([np.einsum("qcjl,qj->qcl", sigS, nu) - S.mu * uS, S.mu * uhS], axis=2)
-                    tw = w[:, None] * phiF
-                    rowsT1 = fdF.reshape(3, -1)
+                    tw = w[:, None] * (phiF if i == 1 else phiS)
+                    rowsT1 = rowsF if i == 1 else rowsS
                     for op, cols in ((opF, colsF), (opS, colsS)):
                         vals = np.einsum("qi,qcm->cim", tw, op)
                         blocks["T1"].append(trip(rowsT1.ravel(), cols, vals.reshape(-1, len(cols))))
-                    covered[beF] += w.sum()
                     continue
                 # kinematic
                 opF2 = np.concatenate([path(F, KF, xF, xbar), uhF], axis=2)
                 opS2 = np.concatenate([path(S, KS, xS, xbar), uhS], axis=2)
-                sw = w[:, None] * phiS
-                rowsT2 = nF + fdS.reshape(3, -1)
+                sw = w[:, None] * (phiF if i == 1 else phiS)
+                rowsT2 = rowsF if i == 1 else rowsS
                 for key, op, cols in (("T2F", opF2, colsF), ("T2S", opS2, colsS)):
                     vals = np.einsum("qi,qcm->cim", sw, op)
                     blocks[key].append(trip(rowsT2.ravel(), cols, vals.reshape(-1, len(cols))))
@@ -589,17 +599,23 @@ def main():
     p.add_argument("--h", type=float, default=0.25, help="fluid mesh size (default 0.25)")
     p.add_argument("--h-solid", type=float, default=0.18, help="solid mesh size (default 0.18)")
     p.add_argument("--dt", type=float, default=1e-4)
+    p.add_argument("--kinematic", choices=("fluid", "solid"), default="fluid",
+                   help="the faces that test the kinematic row: fluid (default; traction on the solid faces) "
+                        "or solid (the rows before 2026-12-17)")
+    p.add_argument("--coupling", choices=("swapped", "legacy"), help=argparse.SUPPRESS)   # deprecated alias
     p.add_argument("--T", type=float, default=0.012)
     p.add_argument("--steps", type=int, default=None, help="stop after this many steps (smoke test)")
     p.add_argument("--vtk", action="store_true", help="write VTK fields at the output times")
     p.add_argument("--out", default="results_hemodynamics_3d")
     a = p.parse_args()
+    if a.coupling:
+        a.kinematic = {"swapped": "fluid", "legacy": "solid"}[a.coupling]
     os.makedirs(a.out, exist_ok=True)
     t0 = time.time()
     mF, mS = tube_meshes(a.h, a.h_solid)
     mF.ngmesh.Save(os.path.join(a.out, "fluid_mesh.vol.gz"))
     mS.ngmesh.Save(os.path.join(a.out, "solid_mesh.vol.gz"))
-    run = TubeFSI(mF, mS, a.order, a.dt)
+    run = TubeFSI(mF, mS, a.order, a.dt, kinematic=a.kinematic)
     print(f"k = {a.order}, h = {a.h}, h_S = {a.h_solid}, dt = {a.dt}: fluid {mF.ne} tets, solid {mS.ne} tets, "
           f"{run.ndof} global unknowns, min coverage {run.coverage.min():.12f}; setup {time.time() - t0:.0f} s",
           flush=True)

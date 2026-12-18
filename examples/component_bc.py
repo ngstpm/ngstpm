@@ -141,7 +141,7 @@ def solve(mesh, order, lam, mu, f, table, g, gN=None, tau=1.0):
 
 
 def solve_fsi(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, bcF, bcS, alpha=1e3, tau=1.0,
-              full=True):
+              full=True, kinematic="fluid"):
     """fsi_interface.solve with component conditions on the outer faces: bcF = (table, g, gN)
     of the fluid trace, bcS = (table, g, gN) of the solid trace (g, gN as in solve). g(X, Y):
     the kinematic data, gS(X, Y): the stress jump sigma_S - sigma_F, at xbar. Fluid with the
@@ -153,7 +153,8 @@ def solve_fsi(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, bcF, bcS,
     the kinematic row, so its error is alpha times the mean over Gamma of the error of etahat_x
     (tests/test_component_bc.py::test_fsi_translation_mode).
     Returns the fluid (sigma_h, u_h, gamma_h, uhat_h, ustar_h), p_h, the solid
-    (sigma_h, eta_h, gamma_h, etahat_h, etastar_h) and the paths (pF, pS)."""
+    (sigma_h, eta_h, gamma_h, etahat_h, etastar_h) and the paths (pF, pS).
+    kinematic: "fluid" (default) or "solid", as in fsi_interface.solve."""
     pF, pS = (transfer_paths(mesh, phi, D, order=order + 4) for D in (DF, DS))
     I = pair(pF, pS)                                                  # side 1: fluid, side 2: solid
     dF, dS = (I.ds(side=i, bonus_intorder=max(6, 2 * order)) for i in (1, 2))
@@ -170,21 +171,32 @@ def solve_fsi(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, bcF, bcS,
         traction_rows(mesh, lhs, rhs, sigmahat_n, te[5], table, gN, D)
     (sPF, wF1, wF2, uF, gamF, uhatF), (sPS, wS1, wS2, eta, gamS, etahat) = trial[:6], trial[8:]
 
-    # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
-    xbar, nubar = pF.target, pF.target_normal
-    tF = -sPF.Extrapolate(xbar) * nubar - tau * muF * (uF - uhatF)
-    tS = sPS.Extrapolate(xbar) * nubar - tau * muS * (eta.Extrapolate() - etahat.Extrapolate())
-    lhs += (tF + tS) * test[5] * dF
-    rhs += gS(*xbar) * nubar * test[5] * dF
-
-    # Gamma_h^S, kinematic:  u_F - alpha eta = g  at xbar
-    xbar = pS.target
     sF = stress(sPF, wF1, wF2) if full else sPF
     sS = stress(sPS, wS1, wS2) if full else sPS
     ubF = uhatF.Transfer(pF, gradient=compliance(sF, INF, muF) + skew(gamF))
     ubS = etahat.Transfer(pS, gradient=compliance(sS, lamS, muS) + skew(gamS))
-    lhs += (ubF - alpha * ubS) * test[13] * dS
-    rhs += g(*xbar) * test[13] * dS
+    if kinematic == "fluid":
+        # Gamma_h^S, traction:  sigma_S n_S + sigma_F n_F = g_nu  at xbar = p_S.target, n_S = -n_F
+        xbar, nS = pS.target, pS.target_normal
+        tS = sPS.Extrapolate(xbar) * nS - tau * muS * (eta - etahat)
+        tF = -sPF.Extrapolate(xbar) * nS - tau * muF * (uF.Extrapolate() - uhatF.Extrapolate())
+        lhs += (tS + tF) * test[13] * dS
+        rhs += gS(*xbar) * nS * test[13] * dS
+        # Gamma_h^F, kinematic:  u_F - alpha eta = g  at xbar = p_F.target
+        lhs += (ubF - alpha * ubS) * test[5] * dF
+        rhs += g(*pF.target) * test[5] * dF
+    elif kinematic == "solid":
+        # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
+        xbar, nubar = pF.target, pF.target_normal
+        tF = -sPF.Extrapolate(xbar) * nubar - tau * muF * (uF - uhatF)
+        tS = sPS.Extrapolate(xbar) * nubar - tau * muS * (eta.Extrapolate() - etahat.Extrapolate())
+        lhs += (tF + tS) * test[5] * dF
+        rhs += gS(*xbar) * nubar * test[5] * dF
+        # Gamma_h^S, kinematic:  u_F - alpha eta = g  at xbar
+        lhs += (ubF - alpha * ubS) * test[13] * dS
+        rhs += g(*pS.target) * test[13] * dS
+    else:
+        raise ValueError(f"kinematic must be 'fluid' or 'solid', not {kinematic!r}")
 
     gfu = GridFunction(fes)
     free = free_dofs(fes, spF[1], True)

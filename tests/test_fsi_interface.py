@@ -19,7 +19,10 @@ POLY = {1: (CF((x + 2 * y, 3 * x - y)), CF(0.3), CF((1 + 2 * x - y, -3 + x + 4 *
 def run(family, h, k, uF=U_F, pF=P_F, eta=ETA):
     lamS, muS, exF, exS, g, gS, uF, eta = problem(uF, pF, eta)
     mesh, DS, DF, _ = domains(family, h, PHI)
-    fluid, p_h, solid = solve(mesh, k, PHI, DF, DS, MU_F, lamS, muS, exF[2], exS[2], g, gS, uF)
+    # kinematic row on the solid faces: alpha_S = 1000 with an O(1) eta; tested on the fluid faces it
+    # sets uhat_F = g + alpha_S T(etahat) and multiplies the solid trace error by alpha_S (snapped,
+    # k = 1: u_F 2.9 / 0.49 at h 0.2 / 0.1 against 6.1e-3 / 1.2e-3 on the solid faces, 2026-12-17)
+    fluid, p_h, solid = solve(mesh, k, PHI, DF, DS, MU_F, lamS, muS, exF[2], exS[2], g, gS, uF, kinematic="solid")
     return side_errors(mesh, fluid, p_h, solid, DF, DS, uF, pF, exF, eta, exS)
 
 

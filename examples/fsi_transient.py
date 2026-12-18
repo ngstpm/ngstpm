@@ -18,7 +18,8 @@ eta the solid DISPLACEMENT. One step t^n -> t^{n+1} = (n+1) dt, all data at t^{n
       a^{n+1} = (x^{n+1} - x^n - dt v^n)/(beta dt^2) - ((1/2-beta)/beta) a^n,
       v^{n+1} = v^n + dt ((1-gamma) a^n + gamma a^{n+1}), for every solid dof x (sigma_S, eta,
       gamma_S, etahat alike; @LinearElasticityProblem/get_kinematic_state.m:41-72);
-  interface (MATLAB sides): traction row on Gamma_h^F as in component_bc.solve_fsi; kinematic
+  interface (kinematic="solid", MATLAB's default sides; the default kinematic="fluid" exchanges
+  the two test sides, see FSITransient): traction row on Gamma_h^F as in component_bc.solve_fsi; kinematic
   row on Gamma_h^S, MATLAB's cdt [T(uhat_F)] - [T(etahat)] = cdt g - T(h0) (InterfaceProblem.m:
   340-354, solve.m:958-976, 1124) divided by cdt = (beta/gamma) dt:
       T(uhat_F; A_F sigma_F + S(gamma_F)) - alpha T(etahat; A_S sigma_S + S(gamma_S))
@@ -108,10 +109,15 @@ class FSITransient:
     on Gamma_h^F (the traction row replaces the flux row; MATLAB: Cauchy traction on Sigma). The
     stabilisation stays tau[0] mu_F as given (MATLAB convective_stabilization = false: the caller
     sets tau_F >= 1 + rho_F max|u|/(2 mu_F), hemodynamics.m:178-183); tau[0] may be a CF, e.g.
-    a facet indicator for a different tau on Gamma_h^F (MATLAB fluid_tau_interface)."""
+    a facet indicator for a different tau on Gamma_h^F (MATLAB fluid_tau_interface).
+
+    kinematic: the faces that test the kinematic row. "fluid" (default since 2026-12-17; the CMAME
+    paper's (TC), MATLAB swap_transmission = true): kinematic row (and K_2) on Gamma_h^F (equation
+    of uhat_F), traction row on Gamma_h^S (equation of etahat, at xbar = p_S.target, the fluid terms
+    from the partner x'); "solid": the placement of the module docstring (the rows before 2026-12-17)."""
 
     def __init__(self, mesh, order, phi, DF, DS, mat, fF, fS, g, gS, bcF, bcS, dt, tau=(1.0, 1.0),
-                 full=True, solver="umfpack", facets=(None, None), kind=None, convection=False):
+                 full=True, solver="umfpack", facets=(None, None), kind=None, convection=False, kinematic="fluid"):
         self.mesh, self.order, self.DF, self.DS, self.mat, self.dt = mesh, order, DF, DS, mat, dt
         self.solver, self.bc, self.convection = solver, (bcF, bcS), convection
         muF, rhoF, lamS, muS, rhoS, b0 = (mat[k] for k in ("mu_F", "rho_F", "lam_S", "mu_S", "rho_S", "b0"))
@@ -147,29 +153,41 @@ class FSITransient:
                     skip.vec[skip.space.GetDofNrs(f)[0]] = 1
             oseen.convection(lhs, trial[:8], test[:8], rhoF * self.beta, skip, DF)
 
-        # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
-        xbar, nubar = pF.target, pF.target_normal
-        tF = -(stress(sPF, wF1, wF2, at=xbar) if full else sPF.Extrapolate(xbar)) * nubar - tau[0] * muF * (uF - uhatF)
-        tS = (stress(sPS, wS1, wS2, at=xbar) if full else sPS.Extrapolate(xbar)) * nubar - tau[1] * muS * (eta.Extrapolate() - etahat.Extrapolate())
-        lhs += (tF + tS) * test[5] * dF
-        if gS is not None:
-            load += gS(*xbar) * nubar * test[5] * dF
-
-        # Gamma_h^S, kinematic:  T(uhat_F) - alpha T(etahat) = g - alpha K_2 (U + c_v V + c_a A)
-        xbar = pS.target
         sF = stress(sPF, wF1, wF2) if full else sPF
         sS = stress(sPS, wS1, wS2) if full else sPS
         ubF = uhatF.Transfer(pF, gradient=compliance(sF, INF, muF) + skew(gamF))
         ubS = etahat.Transfer(pS, gradient=compliance(sS, lamS, muS) + skew(gamS))
-        lhs += (ubF - alpha * ubS) * test[13] * dS
-        load += g(*xbar) * test[13] * dS
+        if kinematic == "fluid":
+            # Gamma_h^S, traction:  sigma_S n_S + sigma_F n_F = g_nu  at xbar = p_S.target, n_S = -n_F
+            xbar, nS = pS.target, pS.target_normal
+            tS = (stress(sPS, wS1, wS2, at=xbar) if full else sPS.Extrapolate(xbar)) * nS - tau[1] * muS * (eta - etahat)
+            tF = -(stress(sPF, wF1, wF2, at=xbar) if full else sPF.Extrapolate(xbar)) * nS - tau[0] * muF * (uF.Extrapolate() - uhatF.Extrapolate())
+            lhs += (tS + tF) * test[13] * dS
+            if gS is not None:
+                load += gS(*xbar) * nS * test[13] * dS
+            # Gamma_h^F, kinematic:  T(uhat_F) - alpha T(etahat) = g - alpha K_2 (U + c_v V + c_a A)
+            kin, dK, xk = test[5], dF, pF.target
+        elif kinematic == "solid":
+            # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
+            xbar, nubar = pF.target, pF.target_normal
+            tF = -(stress(sPF, wF1, wF2, at=xbar) if full else sPF.Extrapolate(xbar)) * nubar - tau[0] * muF * (uF - uhatF)
+            tS = (stress(sPS, wS1, wS2, at=xbar) if full else sPS.Extrapolate(xbar)) * nubar - tau[1] * muS * (eta.Extrapolate() - etahat.Extrapolate())
+            lhs += (tF + tS) * test[5] * dF
+            if gS is not None:
+                load += gS(*xbar) * nubar * test[5] * dF
+            # Gamma_h^S, kinematic:  T(uhat_F) - alpha T(etahat) = g - alpha K_2 (U + c_v V + c_a A)
+            kin, dK, xk = test[13], dS, pS.target
+        else:
+            raise ValueError(f"kinematic must be 'fluid' or 'solid', not {kinematic!r}")
+        lhs += (ubF - alpha * ubS) * kin * dK
+        load += g(*xk) * kin * dK
 
         self.MF = BilinearForm(fes)
         self.MF += rhoF * uF * test[3] * dVF
         self.MS = BilinearForm(fes)
         self.MS += rhoS * eta * test[11] * dVS
         self.K2 = BilinearForm(fes)
-        self.K2 += ubS * test[13] * dS
+        self.K2 += ubS * kin * dK
         for a in (self.MF, self.MS, self.K2):
             a.Assemble()
         self.lhs, self.load = lhs, load

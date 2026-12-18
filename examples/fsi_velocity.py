@@ -13,6 +13,9 @@ One step solves for the midpoint values y = (y^n + y^{n+1})/2 (data averaged ove
 t^{n+1}), then y^{n+1} = 2 y - y^n for every dof:
   fluid: the HDG rows with (2 rho_F/dt) (u, v) and (2 rho_F/dt) (u^n, v) on the right;
   solid: the rows of VelocityStress (masses 2/dt (A sigma, tau), (2 rho_S/dt + b0 dt/2) (v, w));
+  Interface rows: kinematic="fluid" (default since 2026-12-17, as fsi_transient.py) tests the
+  kinematic row on Gamma_h^F (equation of uhat_F) and the traction row on Gamma_h^S (equation of
+  vhat); kinematic="solid" the placement below:
   Gamma_h^F, traction (as fsi_transient.py, the solid flux on v - vhat):
       -sigma_F nubar - tau_F mu_F (u_F - uhat_F) + sigma_S nubar - tau_S (v - vhat) = g_nu;
   Gamma_h^S, kinematic: T(uhat_F; A_F sigma_F + S(gamma_F)) - T(vhat; A_S sigma_S' + S(omega))
@@ -46,7 +49,7 @@ class FSIVelocity:
     bcS = (table, g_D, g_N) with g_D the solid VELOCITY."""
 
     def __init__(self, mesh, order, phi, DF, DS, mat, fF, fS, g, gS, bcF, bcS, dt, tau=(1.0, 1.0), full=True,
-                 facets=(None, None), kind=None):
+                 facets=(None, None), kind=None, kinematic="fluid"):
         self.mesh, self.order, self.DF, self.DS, self.mat, self.dt = mesh, order, DF, DS, mat, dt
         self.bc = (bcF, bcS)
         muF, rhoF, lamS, muS, rhoS, b0 = (mat[k] for k in ("mu_F", "rho_F", "lam_S", "mu_S", "rho_S", "b0"))
@@ -73,27 +76,40 @@ class FSIVelocity:
             traction_rows(mesh, lhs, load, sh, muh, table, gN, D)
         (sPF, wF1, wF2, uF, gamF, uhatF), (sPS, wS1, wS2, v, om, vhat) = trial[:6], trial[S0:S0 + 6]
 
-        # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
-        xbar, nubar = pF.target, pF.target_normal
-        tF = -(stress(sPF, wF1, wF2, at=xbar) if full else sPF.Extrapolate(xbar)) * nubar - tau[0] * muF * (uF - uhatF)
-        tS = (stress(sPS, wS1, wS2, at=xbar) if full else sPS.Extrapolate(xbar)) * nubar - tauS * (v.Extrapolate() - vhat.Extrapolate())
-        lhs += (tF + tS) * test[5] * dF
-        if gS is not None:
-            load += gS(*xbar) * nubar * test[5] * dF
-
-        # Gamma_h^S, kinematic:  T(uhat_F) - T(vhat) = g  at xbar
         sF = stress(sPF, wF1, wF2) if full else sPF
         sS = stress(sPS, wS1, wS2) if full else sPS
         ubF = uhatF.Transfer(pF, gradient=compliance(sF, INF, muF) + skew(gamF))
         ubS = vhat.Transfer(pS, gradient=cs * compliance(sS, lamS, muS) + skew(om))
-        lhs += (ubF - ubS) * test[S0 + 5] * dS
-        load += g(*pS.target) * test[S0 + 5] * dS
+        if kinematic == "fluid":
+            # Gamma_h^S, traction:  sigma_S n_S + sigma_F n_F = g_nu  at xbar = p_S.target, n_S = -n_F
+            xbar, nS = pS.target, pS.target_normal
+            tS = (stress(sPS, wS1, wS2, at=xbar) if full else sPS.Extrapolate(xbar)) * nS - tauS * (v - vhat)
+            tF = -(stress(sPF, wF1, wF2, at=xbar) if full else sPF.Extrapolate(xbar)) * nS - tau[0] * muF * (uF.Extrapolate() - uhatF.Extrapolate())
+            lhs += (tS + tF) * test[S0 + 5] * dS
+            if gS is not None:
+                load += gS(*xbar) * nS * test[S0 + 5] * dS
+            # Gamma_h^F, kinematic:  T(uhat_F) - T(vhat) = g  at xbar = p_F.target
+            kin, dK, xk = test[5], dF, pF.target
+        elif kinematic == "solid":
+            # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
+            xbar, nubar = pF.target, pF.target_normal
+            tF = -(stress(sPF, wF1, wF2, at=xbar) if full else sPF.Extrapolate(xbar)) * nubar - tau[0] * muF * (uF - uhatF)
+            tS = (stress(sPS, wS1, wS2, at=xbar) if full else sPS.Extrapolate(xbar)) * nubar - tauS * (v.Extrapolate() - vhat.Extrapolate())
+            lhs += (tF + tS) * test[5] * dF
+            if gS is not None:
+                load += gS(*xbar) * nubar * test[5] * dF
+            # Gamma_h^S, kinematic:  T(uhat_F) - T(vhat) = g  at xbar
+            kin, dK, xk = test[S0 + 5], dS, pS.target
+        else:
+            raise ValueError(f"kinematic must be 'fluid' or 'solid', not {kinematic!r}")
+        lhs += (ubF - ubS) * kin * dK
+        load += g(*xk) * kin * dK
 
         self.H = H = BilinearForm(fes)                               # the old-state terms
         H += 2 * rhoF / dt * uF * test[3] * dVF
         H += cs * (InnerProduct(compliance(stress(sPS, wS1, wS2), lamS, muS), stress(*test[S0:S0 + 3]))
                    + rhoS * v * test[S0 + 3]) * dVS
-        H += -cs * compliance(sS, lamS, muS).PathIntegral(pS) * test[S0 + 5] * dS
+        H += -cs * compliance(sS, lamS, muS).PathIntegral(pS) * kin * dK
         self.B0 = BilinearForm(fes)
         self.B0 += b0 * v * test[S0 + 3] * dVS
         for a in (H, self.B0):

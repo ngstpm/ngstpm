@@ -37,7 +37,7 @@ OWN = {1: (901.8584176538367, 0.14950890615341908, 9.595295201394056e-06, 203.33
 @pytest.fixture(scope="module")
 def run():
     mF, mS = h3.tube_meshes(0.5, 0.25, length=1.0)
-    return h3.TubeFSI(mF, mS, 1, 1e-4)
+    return h3.TubeFSI(mF, mS, 1, 1e-4, kinematic="solid")     # the ngsolve-tpm reference uses these rows
 
 
 def test_meshes_and_pairing(run):

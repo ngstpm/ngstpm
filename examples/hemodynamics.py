@@ -133,9 +133,11 @@ def boundary_data(mesh):
     return (TABLE_F, zero, gN), (TABLE_S, zero, None)
 
 
-def setup(maxh, order=2, dt=1e-4, mat=MATERIAL, S_solid=1.0, solver="umfpack", gap=0.0, split="symmetric"):
+def setup(maxh, order=2, dt=1e-4, mat=MATERIAL, S_solid=1.0, solver="umfpack", gap=0.0, split="symmetric",
+          kinematic="fluid"):
     """The FSITransient object of the benchmark on channel_mesh(maxh, gap, split), at rest (zero
-    state). S_solid: the solid stabilisation S_S (tau_S = S_solid/mu_S); S_F = mu_F."""
+    state). S_solid: the solid stabilisation S_S (tau_S = S_solid/mu_S); S_F = mu_F. kinematic: the
+    faces that test the kinematic row in FSITransient ("fluid", the default, or "solid")."""
     mesh, DF, DS = channel_mesh(maxh, gap, split)
     bcF, bcS = boundary_data(mesh)
     zero = CF((0, 0))
@@ -143,7 +145,8 @@ def setup(maxh, order=2, dt=1e-4, mat=MATERIAL, S_solid=1.0, solver="umfpack", g
     run = FSITransient(mesh, order, PHI, DF, DS, mat, zero, zero, g, None, bcF, bcS, dt,
                        tau=(1.0, S_solid / mat["mu_S"]), solver=solver,
                        facets=(None, None) if gap == 0 else (mesh.Boundaries("interface_fluid"),
-                                                             mesh.Boundaries("interface")))
+                                                             mesh.Boundaries("interface")),
+                       kinematic=kinematic)
     run.gap, run.split = gap, split
     run.ell_S = interface_heights(gap, split)[1] - 0.5 if gap > 0 else 0.0     # solid path length
     return run
@@ -223,7 +226,7 @@ def solid_displacement(run, solid):
 # ---- the benchmark run ----------------------------------------------------------------------
 
 def benchmark(maxh=0.1, order=2, dt=1e-4, nsteps=120, snapshots=None, mat=MATERIAL, S_solid=1.0,
-              solver="umfpack", log=print, gap=0.0, split="symmetric"):
+              solver="umfpack", log=print, gap=0.0, split="symmetric", kinematic="fluid"):
     """March nsteps from rest; at each snapshot step (default snapshot_steps(dt)) the three
     profiles, and the pressure profile of the step before (for the two-step average). Returns
     (run, snaps, rss, timing): snaps[step] = dict of profiles (+ "pressure_prev"), rss = RSS (MB)
@@ -231,7 +234,7 @@ def benchmark(maxh=0.1, order=2, dt=1e-4, nsteps=120, snapshots=None, mat=MATERI
     if snapshots is None:
         snapshots = snapshot_steps(dt)
     t0 = clock.time()
-    run = setup(maxh, order, dt, mat, S_solid, solver, gap, split)
+    run = setup(maxh, order, dt, mat, S_solid, solver, gap, split, kinematic)
     t_setup = clock.time() - t0
     nF = sum(1 for e in run.mesh.Elements(VOL) if run.DF[e.nr])
     log(f"channel h = {maxh}, gap = {gap:g} ({split}): fluid {nF} elements, wall {run.mesh.ne - nF}; ndof {run.fes.ndof}, "
@@ -305,6 +308,8 @@ if __name__ == "__main__":
     p.add_argument("--S-solid", type=float, default=1.0,
                    help="solid stabilisation S_S (default 1 = MATLAB; mu_S = decision 2)")
     p.add_argument("--solver", choices=("umfpack", "superlu"), default="umfpack")
+    p.add_argument("--kinematic", choices=("fluid", "solid"), default="fluid",
+                   help="the faces that test the kinematic row (FSITransient): fluid (default) or solid")
     p.add_argument("--gap", type=float, default=0.0,
                    help="gap delta (default 0); total gap 2 delta, placed by --split")
     p.add_argument("--split", choices=SPLITS, default="symmetric",
@@ -319,9 +324,10 @@ if __name__ == "__main__":
           f"S_F = mu_F, S_S = {a.S_solid:g}, solver {a.solver}", flush=True)
     snapshots = snapshot_steps(a.dt)
     run, snaps, rss, timing = benchmark(a.h[0], a.k, a.dt, nsteps, snapshots, mat, a.S_solid, a.solver,
-                                        gap=a.gap, split=a.split)
+                                        gap=a.gap, split=a.split, kinematic=a.kinematic)
     print_table(snaps, a.dt)
     if a.out:
         save_run(a.out, run, snaps, rss, timing,
                  dict(driver="hemodynamics", k=a.k, h=a.h[0], dt=a.dt, steps=nsteps, gap=a.gap, split=a.split, material=mat,
-                      S_F=a.mu_f, S_S=a.S_solid, solver=a.solver, start="euler", snapshots=list(snapshots)))
+                      S_F=a.mu_f, S_S=a.S_solid, solver=a.solver, start="euler", snapshots=list(snapshots),
+                      kinematic=a.kinematic))

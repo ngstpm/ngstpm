@@ -76,10 +76,18 @@ ALPHA = 1e3                                                           # alpha_S 
 
 
 def solve(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, gF, alpha=ALPHA, tau=1.0,
-          kind=None, full=True):
+          kind=None, full=True, kinematic="fluid"):
     """g(X, Y): kinematic data at xbar (vector CF); gS(X, Y): the stress jump
     sigma_S - sigma_F at xbar (2x2 CF), g_nu = gS(xbar) nubar; gF: u_F on the
-    box (CF). Returns the fluid (sigma_h, u_h, gamma_h, uhat_h, ustar_h), p_h and the solid
+    box (CF). kinematic: the faces that test the kinematic row. "fluid" (default since 2026-12-17;
+    the placement of the CMAME paper, (TC); MATLAB swap_transmission = true): the kinematic row is
+    the equation of uhat_F on Gamma_h^F and the traction row the equation of the solid trace on
+    Gamma_h^S, at the ends xbar = p_S.target of the solid paths, n_S = p_S.target_normal; "solid":
+    kinematic row on Gamma_h^S, traction row on Gamma_h^F (the module docstring; the rows before
+    2026-12-17, MATLAB's default). With "fluid" the kinematic row sets uhat_F = g + alpha_S T(etahat),
+    which multiplies the solid trace error by alpha_S: at alpha_S = 1000 with an O(1) eta (this
+    module's manufactured problem) use "solid" (tests/test_fsi_interface.py).
+    Returns the fluid (sigma_h, u_h, gamma_h, uhat_h, ustar_h), p_h and the solid
     (sigma_h, eta_h, gamma_h, etahat_h, etastar_h)."""
     pF, pS = (transfer_paths(mesh, phi, D, kind=kind, order=order + 4) for D in (DF, DS))
     I = pair(pF, pS)                                                  # side 1: fluid, side 2: solid
@@ -96,21 +104,32 @@ def solve(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, gF, alpha=ALP
         lhs += sigmahat_n * te[5] * interior_ds(mesh, D)
     (sPF, wF1, wF2, uF, gamF, uhatF), (sPS, wS1, wS2, eta, gamS, etahat) = trial[:6], trial[8:]
 
-    # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
-    xbar, nubar = pF.target, pF.target_normal
-    tF = -sPF.Extrapolate(xbar) * nubar - tau * muF * (uF - uhatF)
-    tS = sPS.Extrapolate(xbar) * nubar - tau * muS * (eta.Extrapolate() - etahat.Extrapolate())
-    lhs += (tF + tS) * test[5] * dF
-    rhs += gS(*xbar) * nubar * test[5] * dF
-
-    # Gamma_h^S, kinematic:  u_F - alpha_S eta = g  at xbar
-    xbar = pS.target
     sF = stress(sPF, wF1, wF2) if full else sPF
     sS = stress(sPS, wS1, wS2) if full else sPS
     ubF = uhatF.Transfer(pF, gradient=compliance(sF, INF, muF) + skew(gamF))
     ubS = etahat.Transfer(pS, gradient=compliance(sS, lamS, muS) + skew(gamS))
-    lhs += (ubF - alpha * ubS) * test[13] * dS
-    rhs += g(*xbar) * test[13] * dS
+    if kinematic == "fluid":
+        # Gamma_h^S, traction:  sigma_S n_S + sigma_F n_F = g_nu  at xbar = p_S.target, n_S = -n_F
+        xbar, nS = pS.target, pS.target_normal
+        tS = sPS.Extrapolate(xbar) * nS - tau * muS * (eta - etahat)
+        tF = -sPF.Extrapolate(xbar) * nS - tau * muF * (uF.Extrapolate() - uhatF.Extrapolate())
+        lhs += (tS + tF) * test[13] * dS
+        rhs += gS(*xbar) * nS * test[13] * dS
+        # Gamma_h^F, kinematic:  u_F - alpha_S eta = g  at xbar = p_F.target
+        lhs += (ubF - alpha * ubS) * test[5] * dF
+        rhs += g(*pF.target) * test[5] * dF
+    elif kinematic == "solid":
+        # Gamma_h^F, traction:  sigma_F n_F + sigma_S n_S = g_nu  at xbar, n_S = nubar = -n_F
+        xbar, nubar = pF.target, pF.target_normal
+        tF = -sPF.Extrapolate(xbar) * nubar - tau * muF * (uF - uhatF)
+        tS = sPS.Extrapolate(xbar) * nubar - tau * muS * (eta.Extrapolate() - etahat.Extrapolate())
+        lhs += (tF + tS) * test[5] * dF
+        rhs += gS(*xbar) * nubar * test[5] * dF
+        # Gamma_h^S, kinematic:  u_F - alpha_S eta = g  at xbar
+        lhs += (ubF - alpha * ubS) * test[13] * dS
+        rhs += g(*pS.target) * test[13] * dS
+    else:
+        raise ValueError(f"kinematic must be 'fluid' or 'solid', not {kinematic!r}")
 
     gfu = GridFunction(fes)
     gfu.components[5].Set(gF, BND, definedon=mesh.Boundaries("outer"))
