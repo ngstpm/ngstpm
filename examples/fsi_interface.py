@@ -69,14 +69,14 @@ import stokes_stress as st
 from elasticity import compliance, free_dofs, hdg_rows, lame, postprocess, skew, solve_linear_system, spaces, stress
 from elasticity_interface import domains
 from elasticity_tpm import at
-from ngstpm import interior_ds, pair, transfer_paths
+from ngstpm import interior_ds, pair, restrict, transfer_paths
 
 INF = float("inf")
 ALPHA = 1e3                                                           # alpha_S = 1/dt, dt = 1e-3
 
 
 def solve(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, gF, alpha=ALPHA, tau=1.0,
-          kind=None, full=True, kinematic="fluid"):
+          kind=None, full=True, kinematic="fluid", datum="trace"):
     """g(X, Y): kinematic data at xbar (vector CF); gS(X, Y): the stress jump
     sigma_S - sigma_F at xbar (2x2 CF), g_nu = gS(xbar) nubar; gF: u_F on the
     box (CF). kinematic: the faces that test the kinematic row. "fluid" (default since 2026-12-17;
@@ -87,6 +87,12 @@ def solve(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, gF, alpha=ALP
     2026-12-17, MATLAB's default). With "fluid" the kinematic row sets uhat_F = g + alpha_S T(etahat),
     which multiplies the solid trace error by alpha_S: at alpha_S = 1000 with an O(1) eta (this
     module's manufactured problem) use "solid" (tests/test_fsi_interface.py).
+    datum (kinematic="fluid" only; opt-in prototype, 2026-12-18): the solid displacement in the
+    kinematic row. "trace": etahat.Transfer(p_S), whose element-scale roughness the fluid feels
+    as an H^(1/2) datum (snapped, alpha_S = 1: sigma_F at order k + 1/2). "post": the
+    post-processed eta* in P_(k+1) on D_h^S (grad eta* ~ A_S sigma_S + S(gamma_S) elementwise,
+    mean of eta), solved with the system, transferred as eta*(x) + int_path (A_S sigma_S +
+    S(gamma_S)); it restores order k + 1 in sigma_F (tests/test_fsi_interface.py).
     Returns the fluid (sigma_h, u_h, gamma_h, uhat_h, ustar_h), p_h and the solid
     (sigma_h, eta_h, gamma_h, etahat_h, etastar_h)."""
     pF, pS = (transfer_paths(mesh, phi, D, kind=kind, order=order + 4) for D in (DF, DS))
@@ -95,19 +101,30 @@ def solve(mesh, order, phi, DF, DS, muF, lamS, muS, fF, fS, g, gS, gF, alpha=ALP
 
     spF, spS = spaces(mesh, order, "outer", DF, split=True), spaces(mesh, order, "outer", DS)
     fes = spF[0] * spS[0]
+    if datum == "post":
+        if kinematic != "fluid":
+            raise ValueError("datum='post' needs kinematic='fluid'")
+        fes = fes * restrict(VectorL2(mesh, order=order + 1), DS) * restrict(VectorL2(mesh, order=0), DS)
+    elif datum != "trace":
+        raise ValueError(f"datum must be 'trace' or 'post', not {datum!r}")
     trial, test = fes.TnT()
     lhs = BilinearForm(fes, condense=True)
     rhs = LinearForm(fes)
     for tr, te, lam, mu, f, D in ((trial[:8], test[:8], INF, muF, fF, DF),
-                                  (trial[8:], test[8:], lamS, muS, fS, DS)):
+                                  (trial[8:14], test[8:14], lamS, muS, fS, DS)):
         sigmahat_n = hdg_rows(lhs, rhs, tr, te, lam, mu, f, tau, D)
         lhs += sigmahat_n * te[5] * interior_ds(mesh, D)
-    (sPF, wF1, wF2, uF, gamF, uhatF), (sPS, wS1, wS2, eta, gamS, etahat) = trial[:6], trial[8:]
+    (sPF, wF1, wF2, uF, gamF, uhatF), (sPS, wS1, wS2, eta, gamS, etahat) = trial[:6], trial[8:14]
 
     sF = stress(sPF, wF1, wF2) if full else sPF
     sS = stress(sPS, wS1, wS2) if full else sPS
     ubF = uhatF.Transfer(pF, gradient=compliance(sF, INF, muF) + skew(gamF))
     ubS = etahat.Transfer(pS, gradient=compliance(sS, lamS, muS) + skew(gamS))
+    if datum == "post":                     # eta*: elementwise Neumann problem, mean of eta
+        es, m, w, r = trial[14], trial[15], test[14], test[15]
+        G = compliance(sS, lamS, muS) + skew(gamS)
+        lhs += (InnerProduct(grad(es) - G, grad(w)) + m * w + (es - eta) * r) * dx(definedonelements=DS)
+        ubS = es.Extrapolate(side=pS) + G.PathIntegral(pS)
     if kinematic == "fluid":
         # Gamma_h^S, traction:  sigma_S n_S + sigma_F n_F = g_nu  at xbar = p_S.target, n_S = -n_F
         xbar, nS = pS.target, pS.target_normal

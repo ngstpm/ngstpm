@@ -77,3 +77,36 @@ def test_nearly_incompressible_modulo():
         e.append(modulo_errors(mesh, fluid, p_h, solid, DF, DS, P_F, exF, exS, c))
     for a, b in zip(*e):
         assert log2(a / b) > 1.7
+
+
+# datum="post" (kinematic="fluid"): the kinematic row reads the post-processed eta* instead of
+# the trace etahat. Exact on the polynomial patch (alpha_S = 1000, as test_patch).
+@pytest.mark.parametrize("k", [1, 2])
+def test_post_datum_patch(k):
+    lamS, muS, exF, exS, g, gS, uF, eta = problem(*POLY[k])
+    mesh, DS, DF, _ = domains("snapped", 0.3, PHI)
+    fluid, p_h, solid = solve(mesh, k, PHI, DF, DS, MU_F, lamS, muS, exF[2], exS[2], g, gS, uF, datum="post")
+    e, mean = side_errors(mesh, fluid, p_h, solid, DF, DS, uF, POLY[k][1], exF, eta, exS)
+    assert max(e) < 1e-10 and abs(mean) < 1e-11
+
+
+def test_post_datum_rate():
+    """Snapped, k = 1, alpha_S = 1, maxh 0.1 -> 0.05 (observed 2026-12-18): sigma_F 1.80e-2 ->
+    2.56e-3 (EOC 2.81) with datum="post", against EOC 1.86 with the trace (1.91e-2 at 0.05) and
+    2.73 with kinematic="solid" (1.47e-3)."""
+    lamS, muS, exF, exS, g, gS, uF, eta = problem(alpha=1.0)
+    e = []
+    for h in (0.1, 0.05):
+        mesh, DS, DF, _ = domains("snapped", h, PHI)
+        fluid, p_h, solid = solve(mesh, 1, PHI, DF, DS, MU_F, lamS, muS, exF[2], exS[2], g, gS, uF,
+                                  alpha=1.0, datum="post")
+        e.append(side_errors(mesh, fluid, p_h, solid, DF, DS, uF, P_F, exF, eta, exS)[0])
+    assert log2(e[0][0] / e[1][0]) > 2.5 and e[1][0] < 1.5 * 2.56e-3
+    assert log2(e[0][2] / e[1][2]) > 1.8
+
+
+def test_post_datum_needs_fluid():
+    lamS, muS, exF, exS, g, gS, uF, eta = problem()
+    mesh, DS, DF, _ = domains("snapped", 0.3, PHI)
+    with pytest.raises(ValueError):
+        solve(mesh, 1, PHI, DF, DS, MU_F, lamS, muS, exF[2], exS[2], g, gS, uF, kinematic="solid", datum="post")
