@@ -35,6 +35,7 @@ def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
     p1 = transfer_paths(mesh1, phi, D1, facets=mesh1.Boundaries("interface") if D1 is None else None)
     p2 = transfer_paths(mesh2, phi, D2, facets=mesh2.Boundaries("interface") if D2 is None else None)
     D1, D2 = p1.elements, p2.elements
+    tau1, tau2 = tau if isinstance(tau, tuple) else (tau, tau)        # stabilisation of each side
     I = pair(p1, p2)                                                  # common subdivision of Gamma
     bonus = max(6, 2 * order) if bonus is None else bonus
     dI = [I.ds(side=i, bonus_intorder=bonus) for i in (1, 2)]
@@ -52,8 +53,8 @@ def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
     X = (x, y, z)[:mesh1.dim]
 
     # HDG on each side: plain NGSolve
-    for q, u, uhat, r, v, mu, kappa, f, D, mesh in ((q1, u1, uhat1, r1, v1, mu1, kappa1, f1, D1, mesh1),
-                                                    (q2, u2, uhat2, r2, v2, mu2, kappa2, f2, D2, mesh2)):
+    for q, u, uhat, r, v, mu, kappa, f, tau, D, mesh in ((q1, u1, uhat1, r1, v1, mu1, kappa1, f1, tau1, D1, mesh1),
+                                                         (q2, u2, uhat2, r2, v2, mu2, kappa2, f2, tau2, D2, mesh2)):
         dV = dx(definedonelements=D)
         dS = dx(element_boundary=True, definedonelements=D)
         qhat_n = q*n + tau*(u - uhat)
@@ -64,8 +65,8 @@ def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
 
     # Gamma_h^1, flux:  qhat_1 . nubar - qhat_2 . nubar = gN . nubar  at xbar
     xbar, nubar = p1.target, p1.target_normal                         # side 1's paths end here
-    qn1 = q1.Extrapolate(xbar)*nubar + tau*(u1 - uhat1)
-    qn2 = q2.Extrapolate(xbar)*nubar - tau*(u2.Extrapolate() - uhat2.Extrapolate())
+    qn1 = q1.Extrapolate(xbar)*nubar + tau1*(u1 - uhat1)
+    qn2 = q2.Extrapolate(xbar)*nubar - tau2*(u2.Extrapolate() - uhat2.Extrapolate())
     lhs += (qn1 - qn2) * mu1 * dI[0]
     rhs += gN(*xbar) * nubar * mu1 * dI[0]
 

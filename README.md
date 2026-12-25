@@ -151,12 +151,13 @@ mesh, D = universal_mesh(equilateral_mesh((-1.5, -1.5), (1.5, 1.5), 0.1), phi)
 p = transfer_paths(mesh, phi, D)                           # the rest as above
 ```
 
-`geo` is a level set (not necessarily a distance) or an explicit geometry. Use
+`geo` is a level set (a smooth one; it need not be a distance) or an explicit geometry. Use
 the returned `D`, not `unfitted_domain` of the new mesh. For an interface
 problem, call `universal_mesh` once per side, each with its own background mesh,
 and pass the two paths to `pair`.
 
-- 2D triangle meshes, `Gamma` smooth (no corners) and resolved by the mesh. The
+- 2D triangle meshes, `Gamma` smooth (no corners), at least 1.5 h from the box and
+  resolved by the mesh (a hole smaller than a triangle can vanish without a message). The
   background should have acute triangles near `Gamma`; others often work, with
   smaller angles. An inverted triangle raises, an angle below 5 degrees warns.
 - Where `Omega` is not convex, `D_h` reaches slightly beyond `Gamma`: the right-hand

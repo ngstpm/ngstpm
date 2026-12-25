@@ -29,7 +29,7 @@ from .geometry import _vertex_values
 from .paths import _Ray
 
 RELAX = 1.5         # the vertices of D_h within RELAX * h of Gamma are moved away from it ...
-ETA = 0.5           # ... by up to ETA * h (the values of Rangarajan and Lew's examples)
+ETA = 0.5           # ... by up to ETA * h
 RINGS = 4           # edges between a cut triangle and a vertex within RELAX * h of Gamma, at most
 ON_GAMMA = 1e-8     # a vertex within ON_GAMMA * h of Gamma is on it, and counts as outside Omega
 MIN_ANGLE = 5.0     # degrees: a smaller angle in D_h gives a warning
@@ -41,11 +41,14 @@ def universal_mesh(mesh, phi, side=1, *, relax=RELAX, eta=ETA):
     phi: a level set (callable of the coordinate CFs) or an explicit geometry (ParametricCurve,
     BSplineCurve, PointCloud), as for unfitted_domain. mesh: straight triangles, acute near
     Gamma (equilateral_mesh); mesh itself is not changed. Its boundary may bound Omega too (a box
-    with a hole), but Gamma must stay about an element away from it.
+    with a hole), but Gamma should stay RELAX * h away from it: the boundary vertices do not move, and
+    nearer to it the angles get small (a ValueError if one would have to move).
     Returns (the new Mesh, D_h). Use this D_h: it is not unfitted_domain of the new mesh, whose
     vertices on Gamma have phi = 0 up to rounding. Triangles outside D_h may be squeezed.
-    Raises RuntimeError if Gamma is not resolved (an inverted triangle, a vertex without a closest
-    point, a Gamma_h that is not a closed polygon); warns if D_h has an angle below MIN_ANGLE.
+    Raises RuntimeError for an inverted triangle, a vertex to be projected without a closest point,
+    or a Gamma_h that is not a closed polygon; warns if D_h has an angle below MIN_ANGLE. This does
+    not catch every unresolved Gamma: only the signs of phi at the vertices are seen, so a hole
+    smaller than a triangle can vanish without a message.
     """
     if side not in (1, 2):
         raise ValueError(f"side must be 1 ({{phi < 0}}) or 2 ({{phi > 0}}), not {side!r}")
@@ -74,7 +77,11 @@ def universal_domains(mesh, phi, *, relax=RELAX, eta=ETA):
         slivers = tris[~D & on_gamma[tris].all(axis=1)]
         if not len(slivers):
             break
-        inside[slivers[np.arange(len(slivers)), background.distance[slivers].argmin(axis=1)]] = True
+        if np.isnan(background.distance[slivers]).any():
+            raise RuntimeError("universal meshes: no closest point of Gamma found for a vertex of the triangle at "
+                               f"{background.P[slivers[0]].mean(axis=0)}; refine the background mesh")
+        nearest = slivers[np.arange(len(slivers)), background.distance[slivers].argmin(axis=1)]
+        inside[nearest] = background.counted[nearest] = True
     new, P = background.fit(D, relax, eta)
     _check(P, background, D, "D_1")
     _check(P, background, ~D, "D_2")
@@ -88,6 +95,7 @@ class _Background:
     inside    (n,)    in Omega (the given side);    h     (n,)     mean length of the edges at a vertex;
     foot      (n, 2)  the closest point on Gamma;   distance (n,)  the distance to it;
     normal    (n, 2)  the unit normal of Gamma there, out of Omega.
+    counted   (n,)    outside Omega, but counted as inside by universal_domains.
     foot, distance, normal are NaN away from Gamma and where the closest point is not found."""
 
     def __init__(self, mesh, phi, side):
@@ -100,6 +108,7 @@ class _Background:
         sign = 1 if side == 1 else -1
         self.inside = sign * np.asarray(_vertex_values(mesh, phi), dtype=float) < 0
         n = len(self.P)
+        self.counted = np.zeros(n, dtype=bool)
         edges = np.unique(np.sort(self.tris[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0)
         length = np.linalg.norm(self.P[edges[:, 0]] - self.P[edges[:, 1]], axis=1)
         self.h = (np.bincount(edges.ravel(), np.repeat(length, 2), n)
@@ -134,9 +143,9 @@ class _Background:
         if lost.any():
             raise RuntimeError(f"universal meshes: no closest point of Gamma found for the vertex "
                                f"{self.P[np.flatnonzero(lost)[0]]}; refine the background mesh")
-        # signed depth in Omega: 0 for a vertex that universal_domains only counts as inside, which starts from Gamma
-        outward = np.einsum("ij,ij->i", self.P - self.foot, self.normal) >= 0
-        depth, start = np.where(outward, 0.0, self.distance), np.where(outward[:, None], self.foot, self.P)
+        # a vertex that universal_domains only counts as inside starts from Gamma, at depth 0
+        depth = np.where(self.counted, 0.0, self.distance)
+        start = np.where(self.counted[:, None], self.foot, self.P)
         move = used & self.inside & ~self.boundary & (depth < relax * self.h)      # False where depth is NaN
         P = self.P.copy()
         P[project] = self.foot[project]

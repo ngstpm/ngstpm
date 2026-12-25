@@ -179,6 +179,18 @@ def test_box_with_a_hole():
     assert sqrt(Integrate((uh - u(x, y))**2 * dx(definedonelements=D), mesh)) < 1e-10
 
 
+@pytest.mark.parametrize("side", [1, 2])
+@pytest.mark.parametrize("maxh", [0.2, 0.1, 0.05])
+def test_annulus_with_a_polynomial_level_set(side, maxh):
+    """Newton from a vertex away from both circles may end on the farther one; such a vertex must not move."""
+    phi = lambda X, Y: (X * X + Y * Y - 0.25) * (X * X + Y * Y - 1)
+    mesh, D = universal_mesh(background(maxh), phi, side)
+    rho = np.hypot(*arrays(mesh)[0][gamma_vertices(mesh, D)].T)
+    assert np.minimum(abs(rho - 0.5), abs(rho - 1)).max() < 1e-11 and rho.min() < 0.6 and rho.max() > 0.9
+    P, T = arrays(mesh)
+    assert _min_angle(P[T[marked(D)]]) > 10
+
+
 @pytest.mark.parametrize("shared", [False, True])
 def test_interface_reproduces_polynomials(shared):
     u1, u2 = (lambda X, Y: 1 + X * X - Y), (lambda X, Y: X * Y + 2 * Y * Y)
@@ -195,6 +207,12 @@ def test_interface_reproduces_polynomials(shared):
         sol = two_meshes.solve(mesh1, mesh2, 2, phi, *data, D1=D1, D2=D2, outer=".*")
     for uh, qh, u, q, mesh, D in ((sol[1], sol[0], u1, q1, mesh1, D1), (sol[4], sol[3], u2, q2, mesh2, D2)):
         assert example.norms([(uh - u(x, y), mesh, D)]) < 1e-8 and example.norms([(qh - q(x, y), mesh, D)]) < 1e-7
+
+
+def test_tau_scaled_with_kappa():
+    """With tau = 1 on both sides the error of u at kappa_1 = 100 is about 100 times that at kappa_1 = 1."""
+    u, _ = example.interface(0.2, 2, kappa=(1.0, 1.0))
+    assert example.interface(0.2, 2, kappa=(100.0, 1.0))[0] < 2 * u
 
 
 @pytest.mark.parametrize("problem", [example.dirichlet, example.interface])
