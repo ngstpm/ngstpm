@@ -130,6 +130,41 @@ tangent plane of the nearest cloud point), so `sigma` is also the normal of
 `Gamma` at the end of the path, and `h` must be below the reach of `Gamma`.
 A KD-tree is used when scipy is installed.
 
+### Universal meshes
+
+`universal_mesh(mesh, geo)` fits a background mesh to `Gamma` by moving
+vertices only (Rangarajan and Lew, IJNME 98 (2014) 236–264): `D_h` is the set
+of triangles with at least one vertex in `Omega`; its vertices outside `Omega`
+go to their closest point on `Gamma`, and its vertices inside, close to
+`Gamma`, are moved away from it. All vertices of `Gamma_h` are then on `Gamma` and the paths
+have length O(h^2). The triangles stay straight; the transfer does the work of
+the curved elements of the original method.
+
+| | |
+|---|---|
+| `mesh, D = universal_mesh(mesh, geo, side=1)` | one side; `side=2` is `{phi > 0}` |
+| `mesh, D1, D2 = universal_domains(mesh, geo)` | both sides on one mesh, sharing `Gamma_h` |
+| `equilateral_mesh((x0, y0), (x1, y1), maxh)` | a background mesh for them |
+
+```python
+mesh, D = universal_mesh(equilateral_mesh((-1.5, -1.5), (1.5, 1.5), 0.1), phi)
+p = transfer_paths(mesh, phi, D)                           # the rest as above
+```
+
+`geo` is a level set (not necessarily a distance) or an explicit geometry. Use
+the returned `D`, not `unfitted_domain` of the new mesh. For an interface
+problem, call `universal_mesh` once per side, each with its own background mesh,
+and pass the two paths to `pair`.
+
+- 2D triangle meshes, `Gamma` smooth (no corners) and resolved by the mesh. The
+  background should have acute triangles near `Gamma`; others often work, with
+  smaller angles. An inverted triangle raises, an angle below 5 degrees warns.
+- Where `Omega` is not convex, `D_h` reaches slightly beyond `Gamma`: the right-hand
+  side must be continued smoothly there. Extended by zero it limits the order for
+  k >= 2.
+- `snapped_domains` differs: it moves all the vertices of the cut elements onto `Gamma` and
+  drops those elements.
+
 ### Interface problems
 
 Each side `i` has its own element set `D_i` and its own paths
@@ -224,6 +259,7 @@ python examples/poisson_tpm_3d.py       # Dirichlet: ball, torus (a few minutes)
 python examples/poisson_tpm_neumann.py  # Neumann condition on the unfitted boundary
 python examples/poisson_interface.py    # interface problem: fitted, snapped, unfitted
 python examples/poisson_interface_two_meshes.py  # the same on two non-matching meshes
+python examples/poisson_universal.py    # Dirichlet and interface problems on universal meshes (about a minute)
 python examples/poisson_interface_two_meshes_3d.py  # two meshes, unit sphere (a few minutes)
 python examples/poisson_interface_3d.py  # one carved background mesh: EXPERIMENTAL, does not converge
 pytest

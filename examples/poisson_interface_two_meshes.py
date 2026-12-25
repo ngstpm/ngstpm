@@ -16,7 +16,7 @@ from netgen.geom2d import SplineGeometry
 from ngsolve import *
 
 from poisson import solve_linear_system
-from ngstpm import interior_ds, pair, transfer_paths
+from ngstpm import interior_ds, pair, restrict, transfer_paths
 
 
 def meshes(maxh1, maxh2):
@@ -28,17 +28,21 @@ def meshes(maxh1, maxh2):
     return Mesh(g1.GenerateMesh(maxh=maxh1)), Mesh(g2.GenerateMesh(maxh=maxh2))
 
 
-def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, bonus=None):
-    p1 = transfer_paths(mesh1, phi, facets=mesh1.Boundaries("interface"))   # D_1: all of mesh1
-    p2 = transfer_paths(mesh2, phi, facets=mesh2.Boundaries("interface"))   # D_2: all of mesh2
+def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, bonus=None, D1=None, D2=None,
+          outer="outer"):
+    """D1, D2: the element sets of the two sides (default: all of mesh1, mesh2, with Gamma_h^i
+    the boundary "interface" of mesh i); outer: the boundaries of mesh2 where u_2 = g."""
+    p1 = transfer_paths(mesh1, phi, D1, facets=mesh1.Boundaries("interface") if D1 is None else None)
+    p2 = transfer_paths(mesh2, phi, D2, facets=mesh2.Boundaries("interface") if D2 is None else None)
     D1, D2 = p1.elements, p2.elements
     I = pair(p1, p2)                                                  # common subdivision of Gamma
     bonus = max(6, 2 * order) if bonus is None else bonus
     dI = [I.ds(side=i, bonus_intorder=bonus) for i in (1, 2)]
 
-    fes1 = VectorL2(mesh1, order=order) * L2(mesh1, order=order) * FacetFESpace(mesh1, order=order)
-    fes2 = (VectorL2(mesh2, order=order) * L2(mesh2, order=order)
-            * FacetFESpace(mesh2, order=order, dirichlet="outer"))
+    fes1 = (restrict(VectorL2(mesh1, order=order), D1) * restrict(L2(mesh1, order=order), D1)
+            * restrict(FacetFESpace(mesh1, order=order), D1))
+    fes2 = (restrict(VectorL2(mesh2, order=order), D2) * restrict(L2(mesh2, order=order), D2)
+            * restrict(FacetFESpace(mesh2, order=order, dirichlet=outer), D2))
     fes = I.Space(fes1, fes2)                                         # one space on two meshes
     (q1, u1, uhat1, q2, u2, uhat2), (r1, v1, mu1, r2, v2, mu2) = fes.TnT()
 
@@ -73,7 +77,7 @@ def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
     rhs += gD(*xbar) * mu2 * dI[1]
 
     gfu = I.GridFunction(fes)
-    gfu.components[5].Set(g, definedon=mesh2.Boundaries("outer"))
+    gfu.components[5].Set(g, definedon=mesh2.Boundaries(outer))
     solve_linear_system(lhs, rhs, gfu)
     return gfu.components
 

@@ -54,7 +54,7 @@ from ngstpm import interior_ds, pair, restrict, snapped_domains, transfer_paths,
 
 
 def solve(mesh, order, phi, D1, D2, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, kind=None, bonus=None,
-          condense=True):
+          condense=True, outer="outer"):
     p1 = transfer_paths(mesh, phi, D1, kind=kind)                     # side 1: x -> p1.target on Gamma
     p2 = transfer_paths(mesh, phi, D2, kind=kind)                     # side 2
     I = pair(p1, p2)                                                  # common subdivision of Gamma
@@ -63,7 +63,7 @@ def solve(mesh, order, phi, D1, D2, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
 
     V1, V2 = (restrict(VectorL2(mesh, order=order), D) for D in (D1, D2))
     W1, W2 = (restrict(L2(mesh, order=order), D) for D in (D1, D2))
-    M1, M2 = (restrict(FacetFESpace(mesh, order=order, dirichlet="outer"), D) for D in (D1, D2))
+    M1, M2 = (restrict(FacetFESpace(mesh, order=order, dirichlet=outer), D) for D in (D1, D2))
     fes = V1 * W1 * M1 * V2 * W2 * M2
     (q1, u1, uhat1, q2, u2, uhat2), (r1, v1, mu1, r2, v2, mu2) = fes.TnT()
 
@@ -99,7 +99,7 @@ def solve(mesh, order, phi, D1, D2, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
 
     gfu = GridFunction(fes)
     for uhat in (gfu.components[2], gfu.components[5]):
-        uhat.Set(g, definedon=mesh.Boundaries("outer"))
+        uhat.Set(g, definedon=mesh.Boundaries(outer))
     solve_linear_system(lhs, rhs, gfu)
     return gfu.components
 
