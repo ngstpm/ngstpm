@@ -7,12 +7,15 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from ngsolve import CF, Integrate, atan2, cos, ds, dx, sqrt, x, y
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+from ngsolve import (CF, L2, BilinearForm, FacetFESpace, Integrate, VectorL2, atan2, cos, div, ds, dx, grad, specialcf,
+                     sqrt, x, y)
 from ngsolve.meshes import MakeStructured2DMesh
 
-from ngstpm import (ParametricCurve, PointCloud, boundary_facets, equilateral_mesh, pair, transfer_paths,
-                    universal_domains, universal_mesh)
-from ngstpm.universal import _LevelSet, _min_angle
+from ngstpm import (ParametricCurve, PointCloud, boundary_ds, boundary_facets, equilateral_mesh, interior_ds, pair,
+                    restrict, transfer_paths, universal_domains, universal_mesh)
+from ngstpm.universal import OVERLAP, SPLIT_ANGLE, _LevelSet, _min_angle
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
 import poisson_interface as one_mesh  # noqa: E402
@@ -231,3 +234,113 @@ def test_two_meshes_pair_at_random_positions(seed):
         mesh, D = universal_mesh(background(maxh, L=1.7), phi, side)
         paths.append(transfer_paths(mesh, phi, D))
     pair(*paths)
+
+
+def overlap(mesh, D, geo):
+    """Largest distance of the midpoint of a face of Gamma_h beyond Gamma (geo.normal points out of D),
+    relative to the height of its triangle in D."""
+    P, T = arrays(mesh)
+    gamma, inside, worst = boundary_facets(mesh, D)[0], marked(D), 0.0
+    for f in mesh.facets:
+        if gamma[f.nr]:
+            a, b = (P[v.nr] for v in f.vertices)
+            foot, normal = geo.closest(0.5 * (a + b)[None])
+            t = next(e.nr for e in f.elements if inside[e.nr])
+            c = P[np.setdiff1d(T[t], [v.nr for v in f.vertices])[0]]
+            height = abs((b - a)[0] * (c - a)[1] - (b - a)[1] * (c - a)[0]) / np.linalg.norm(b - a)
+            worst = max(worst, float((0.5 * (a + b) - foot[0]) @ normal[0]) / height)
+    return worst
+
+
+@pytest.mark.parametrize("geometry", GEOMETRIES)
+@pytest.mark.parametrize("k", [2, 3])
+def test_split_degree(geometry, k):
+    geo, outward = GEOMETRIES[geometry](), -ParametricCurve(flower_xy)        # the normal out of {phi > 0}
+    old, D0 = universal_mesh(background(0.2), geo, side=2)
+    mesh, D = universal_mesh(background(0.2), geo, side=2, split_degree=k)
+    (P0, T0), (P, T) = arrays(old), arrays(mesh)
+    new = len(P) - len(P0)
+    assert new > 0 and len(T) - len(T0) == 2 * new and sum(marked(D)) - sum(marked(D0)) == new
+    assert np.array_equal(P[:len(P0)], P0) and list(D)[:len(T0)] == list(D0)
+    assert mesh.nv - mesh.nedge + mesh.ne == 1                                # conforming: Euler's formula for a square
+    a, b = P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]]
+    area = 0.5 * (a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+    assert (area > 0).all() and abs(area.sum() - 9) < 1e-12
+    V = gamma_vertices(mesh, D)
+    assert np.isin(np.arange(len(P0), len(P)), V).all()
+    assert np.linalg.norm(P[V] - outward.closest(P[V])[0], axis=1).max() < 1e-10
+    assert overlap(old, D0, outward) > OVERLAP / (k + 1)**2 >= overlap(mesh, D, outward)
+    assert _min_angle(P[T[marked(D)]]) >= SPLIT_ANGLE
+
+
+def test_split_degree_only_where_needed():
+    """Degree 1, a convex Omega, or a fine mesh: nothing to split, and the mesh is the same."""
+    disk = lambda X, Y: sqrt(X * X + Y * Y) - 1
+    for phi, side, maxh, k in ((not_a_distance, 2, 0.2, 1), (disk, 1, 0.3, 4), (not_a_distance, 2, 0.1, 2)):
+        (m1, D1), (m2, D2) = (universal_mesh(background(maxh), phi, side, split_degree=s) for s in (None, k))
+        assert all(np.array_equal(a, b) for a, b in zip(arrays(m1), arrays(m2))) and list(D1) == list(D2)
+
+
+def test_split_degree_shared():
+    geo = ParametricCurve(flower_xy)
+    old = universal_domains(background(0.2), geo)
+    mesh, D1, D2 = universal_domains(background(0.2), geo, split_degree=3)
+    assert max(overlap(old[0], old[1], geo), overlap(old[0], old[2], -geo)) > OVERLAP / 16
+    assert max(overlap(mesh, D1, geo), overlap(mesh, D2, -geo)) <= OVERLAP / 16
+    P, T = arrays(mesh)
+    assert list(D2) == list(~D1) and min(_min_angle(P[T[marked(D)]]) for D in (D1, D2)) >= SPLIT_ANGLE
+
+
+def test_split_degree_warns():
+    with pytest.warns(UserWarning, match="cannot be split well"):
+        universal_mesh(background(0.25), ParametricCurve(flower_xy), side=2, split_degree=4)
+
+
+def test_split_degree_keeps_materials():
+    old = background(0.2)
+    old.ngmesh.SetMaterial(1, "fluid")
+    mesh, _ = universal_mesh(old, not_a_distance, side=2, split_degree=3)
+    assert set(mesh.GetMaterials()) == {"fluid"} and mesh.GetBoundaries() == old.GetBoundaries()
+    assert abs(Integrate(CF(1) * dx("fluid"), mesh) - 9) < 1e-12
+
+
+def negative_eigenvalues(k, split_degree):
+    """Negative eigenvalues found of u -> -Delta u outside the flower (HDG, tau = 1, u = 0 on Gamma)."""
+    mesh, D = universal_mesh(background(0.25), not_a_distance, side=2, split_degree=split_degree)
+    paths, n = transfer_paths(mesh, not_a_distance, D, order=k + 4), specialcf.normal(2)
+    dV, dS = dx(definedonelements=D), dx(element_boundary=True, definedonelements=D)
+    fes = (restrict(VectorL2(mesh, order=k), D) * restrict(L2(mesh, order=k), D)
+           * restrict(FacetFESpace(mesh, order=k, dirichlet=".*"), D))
+    (q, u, uhat), (r, v, mu) = fes.TnT()
+    qhat_n = q * n + (u - uhat)
+    a, m = BilinearForm(fes), BilinearForm(fes)
+    a += q * r * dV - u * div(r) * dV + uhat * (r * n) * dS - q * grad(v) * dV + qhat_n * v * dS
+    a += qhat_n * mu * interior_ds(mesh, D) + uhat.Transfer(paths, gradient=-q) * mu * boundary_ds(mesh, D)
+    m += u * v * dV
+    free = np.array(list(fes.FreeDofs()), dtype=bool)
+    A, M = (sp.csr_matrix(b.Assemble().mat.CSR(), shape=(fes.ndof, fes.ndof))[free][:, free].tocsc() for b in (a, m))
+    lu = spla.splu(A)
+    inverse = spla.LinearOperator(A.shape, matvec=lambda w: lu.solve(M @ w), dtype=float)
+    try:
+        e = spla.eigs(inverse, k=4, ncv=50, maxiter=6, which="SR", tol=1e-5, v0=np.ones(A.shape[0]), return_eigenvectors=False)
+    except spla.ArpackNoConvergence as err:                                   # no negative ones: zeros (q, uhat) are left
+        e = err.eigenvalues
+    return (e.real < -1e-7).sum()
+
+
+def test_split_degree_removes_negative_eigenvalues():
+    """They are what makes small implicit time steps blow up."""
+    assert negative_eigenvalues(2, None) > 0
+    assert negative_eigenvalues(2, 2) == 0
+
+
+@pytest.mark.parametrize("k", [2, 3])
+def test_order_with_split(k):
+    """Outside the flower, the faces beyond Gamma split at each mesh size."""
+    error = []
+    u = lambda X, Y: cos(2 * X) * cos(Y + 0.3)
+    for maxh in (0.2, 0.1):
+        mesh, D = universal_mesh(background(maxh), not_a_distance, side=2, split_degree=k)
+        _, uh, _ = poisson_tpm.solve(mesh, k, 5 * u(x, y), u, not_a_distance, inner=D)[0]
+        error.append(sqrt(Integrate((uh - u(x, y))**2 * dx(definedonelements=D, bonus_intorder=6), mesh)))
+    assert log2(error[0] / error[1]) > k + 0.7

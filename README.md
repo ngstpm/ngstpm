@@ -163,6 +163,10 @@ and pass the two paths to `pair`.
 - Where `Omega` is not convex, `D_h` reaches slightly beyond `Gamma`: the right-hand
   side must be continued smoothly there. Extended by zero it limits the order for
   k >= 2.
+- There the transfer paths run back into the triangle. For k >= 2 on a coarse mesh this can make
+  the problem lose its positivity, and computations with small time steps blow up.
+  `split_degree=k` (both functions) puts one more vertex on `Gamma` on the faces that reach too
+  far and cuts the two triangles at each in two; by default nothing is split.
 - `snapped_domains` differs: it moves all the vertices of the cut elements onto `Gamma` and
   drops those elements.
 

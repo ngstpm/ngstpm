@@ -33,9 +33,12 @@ ETA = 0.5           # ... by up to ETA * h
 RINGS = 4           # edges between a cut triangle and a vertex within RELAX * h of Gamma, at most
 ON_GAMMA = 1e-8     # a vertex within ON_GAMMA * h of Gamma is on it, and counts as outside Omega
 MIN_ANGLE = 5.0     # degrees: a smaller angle in D_h gives a warning
+OVERLAP = 1.2       # split_degree=k: a face may reach OVERLAP / (k + 1)^2 * (height of its triangle) beyond Gamma
+SPLIT_ANGLE = 10.0  # degrees: no split that leaves a smaller angle
+SPLIT_PASSES = 3
 
 
-def universal_mesh(mesh, phi, side=1, *, relax=RELAX, eta=ETA):
+def universal_mesh(mesh, phi, side=1, *, relax=RELAX, eta=ETA, split_degree=None):
     """The universal mesh of Omega = {phi < 0} (side=2: {phi > 0}) on the background mesh.
 
     phi: a level set (callable of the coordinate CFs) or an explicit geometry (ParametricCurve,
@@ -49,6 +52,15 @@ def universal_mesh(mesh, phi, side=1, *, relax=RELAX, eta=ETA):
     or a Gamma_h that is not a closed polygon; warns if D_h has an angle below MIN_ANGLE. This does
     not catch every unresolved Gamma: only the signs of phi at the vertices are seen, so a hole
     smaller than a triangle can vanish without a message.
+
+    split_degree: the degree k of the HDG spaces. Where Omega is not convex a face of Gamma_h reaches
+    beyond Gamma, and the transfer path runs back into its triangle. If it reaches further than about
+    1.2 / (k + 1)^2 of the height of the triangle, the transferred trace can take the wrong sign, and
+    computations with small viscosity and small time steps can blow up (seen for k >= 2). With
+    split_degree=k such a face gets one more vertex on Gamma, and the two triangles at it are cut in
+    two; their new halves come last in the mesh. A face that cannot be split without an angle below
+    SPLIT_ANGLE stays, with a warning. The default None changes no connectivity. The bound is
+    computed for a model of one face and tested, not proved.
     """
     if side not in (1, 2):
         raise ValueError(f"side must be 1 ({{phi < 0}}) or 2 ({{phi > 0}}), not {side!r}")
@@ -56,16 +68,19 @@ def universal_mesh(mesh, phi, side=1, *, relax=RELAX, eta=ETA):
     D = background.inside[background.tris].any(axis=1)
     new, P = background.fit(D, relax, eta)
     _check(P, background, D, "D_h")
+    if split_degree is not None:
+        new, D = _split(new, P, background, D, split_degree, both=False)
     return new, BitArray(D.tolist())
 
 
-def universal_domains(mesh, phi, *, relax=RELAX, eta=ETA):
+def universal_domains(mesh, phi, *, relax=RELAX, eta=ETA, split_degree=None):
     """One universal mesh for both sides of Gamma: (the new Mesh, D_1, D_2), where D_2 is the
     complement of D_1 and both have the same Gamma_h, with its vertices on Gamma.
 
     The rule for side 1 alone can leave a triangle of D_2 with its three vertices on Gamma, which
     is a sliver. The vertex of such a triangle nearest to Gamma is therefore counted as inside
-    Omega_1 (and moved inside), until there is none. Arguments and errors as for universal_mesh.
+    Omega_1 (and moved inside), until there is none. Arguments and errors as for universal_mesh; split_degree looks at
+    the faces that reach too far beyond Gamma from either side.
     """
     background = _Background(mesh, phi, 1)
     tris, inside = background.tris, background.inside
@@ -85,6 +100,8 @@ def universal_domains(mesh, phi, *, relax=RELAX, eta=ETA):
     new, P = background.fit(D, relax, eta)
     _check(P, background, D, "D_1")
     _check(P, background, ~D, "D_2")
+    if split_degree is not None:
+        new, D = _split(new, P, background, D, split_degree, both=True)
     return new, BitArray(D.tolist()), BitArray((~D).tolist())
 
 
@@ -125,11 +142,15 @@ class _Background:
             near[edges[near[edges].any(axis=1)]] = True
         near = np.flatnonzero(near)
         self.foot, self.normal, self.distance = np.full((n, 2), np.nan), np.full((n, 2), np.nan), np.full(n, np.nan)
-        closest = phi.closest if hasattr(phi, "closest") else _LevelSet(mesh, phi).closest
-        self.foot[near], N = closest(self.P[near])
-        self.normal[near] = sign * np.asarray(N)
+        self.sign, self.geo = sign, phi if hasattr(phi, "closest") else _LevelSet(mesh, phi)
+        self.foot[near], self.normal[near] = self.closest(self.P[near])
         self.distance[near] = np.linalg.norm(self.P[near] - self.foot[near], axis=1)
         self.inside &= ~(self.distance <= ON_GAMMA * self.h)        # not left to the rounding of phi
+
+    def closest(self, X):
+        """The closest points on Gamma and the unit normals out of Omega there."""
+        foot, normal = self.geo.closest(X)
+        return foot, self.sign * np.asarray(normal)
 
     def fit(self, D, relax, eta):
         """The Mesh with the vertices of the triangles D (bool) moved, and its vertices."""
@@ -175,6 +196,78 @@ def _check(P, background, D, name):
     if a < MIN_ANGLE:
         warnings.warn(f"universal meshes: smallest angle of {name} {a:.1f} degrees; the background mesh does not "
                       "resolve Gamma or has non-acute triangles near it", stacklevel=3)
+
+
+def _split(mesh, P, background, D, k, both):
+    """(The Mesh, D) with one more vertex on Gamma on the faces of Gamma_h that reach further than
+    OVERLAP / (k + 1)^2 * height beyond Gamma from the triangle in D (both: or from the other one)."""
+    T, sign = background.tris.copy(), np.sign(_area(background.P[background.tris]))
+    parent = np.arange(len(T))
+    for turn in range(SPLIT_PASSES + 1):
+        faces, t1, t2 = _interface(T, D)
+        a, b = P[faces[:, 0]], P[faces[:, 1]]
+        length, mid = np.linalg.norm(b - a, axis=1), 0.5 * (a + b)
+        foot, normal = background.closest(mid)
+        beyond = ((mid - foot) * normal).sum(axis=1)                                # > 0: out of Omega
+        reach = beyond * length / (2 * np.abs(_area(P[T[t1]])))
+        if both:
+            reach = np.maximum(reach, -beyond * length / (2 * np.abs(_area(P[T[t2]]))))
+        far = np.flatnonzero(reach > OVERLAP / (k + 1)**2)                          # False where reach is NaN
+        if not len(far) or turn == SPLIT_PASSES:
+            break
+        touched, count = set(), len(P)
+        for f in far[np.argsort(-reach[far])]:                                      # the worst first
+            if touched & {t1[f], t2[f]}:
+                continue                                                            # in the next pass
+            Q = background.closest(a[f] + np.linspace(0.3, 0.7, 9)[:, None] * (b[f] - a[f]))[0]
+            best, angle = None, SPLIT_ANGLE
+            for q in Q[np.isfinite(Q).all(axis=1)]:
+                V = np.vstack((P, q))
+                halves = [_halves(T[t], faces[f], len(P)) for t in (t1[f], t2[f])]
+                area = np.array([_area(V[h]) * sign[t] for h, t in zip(halves, (t1[f], t2[f]))])
+                smallest = min(_min_angle(V[h]) for h in halves[:2 if both else 1])
+                if (area > 0).all() and smallest >= angle:
+                    best, angle = (V, halves), smallest
+            if best is None:
+                continue
+            P, halves = best
+            for t, h in zip((t1[f], t2[f]), halves):
+                T[t] = h[0]
+                T, D, sign, parent = np.vstack((T, h[1])), np.r_[D, D[t]], np.r_[sign, sign[t]], np.r_[parent, parent[t]]
+            touched |= {t1[f], t2[f]}
+        if len(P) == count:
+            break
+    if len(far):
+        warnings.warn(f"universal meshes: {len(far)} faces of Gamma_h reach further beyond Gamma than advisable for "
+                      f"degree {k} and cannot be split well, e.g. at {mid[far[reach[far].argmax()]]}; refine the "
+                      "background mesh", stacklevel=3)
+    old, n = len(background.tris), len(background.P)
+    if len(P) == n:
+        return mesh, D
+    ngmesh = mesh.ngmesh.Copy()
+    for p in P[n:]:
+        ngmesh.Add(MeshPoint(Pnt(*p, 0)))
+    E = ngmesh.Elements2D().NumPy()
+    index = E["index"].copy()
+    E["nodes"][:, :3] = T[:old] + 1
+    for t in range(old, len(T)):
+        ngmesh.Add(Element2D(int(index[parent[t]]), [int(i) + 1 for i in T[t]]))
+    return Mesh(ngmesh), D
+
+
+def _interface(T, D):
+    """The faces (n, 2) between the triangles D (bool) and the rest, and their triangles in D and outside."""
+    E = np.sort(T[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    owner = np.repeat(np.arange(len(T)), 3)
+    order = np.lexsort((~D[owner], E[:, 1], E[:, 0]))                               # of two equal faces D first
+    E, owner = E[order], owner[order]
+    i = np.flatnonzero((E[1:] == E[:-1]).all(axis=1) & (D[owner[1:]] != D[owner[:-1]]))
+    return E[i], owner[i], owner[i + 1]
+
+
+def _halves(t, face, new):
+    """The two triangles (2, 3) into which the vertex new on the given face cuts the triangle t."""
+    return np.array([np.where(t == face[1], new, t), np.where(t == face[0], new, t)])
 
 
 def _area(V):
