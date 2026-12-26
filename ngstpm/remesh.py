@@ -10,20 +10,24 @@ be continued:
     outside="polynomial"   by the polynomial of the old element next to the strip;
     outside="transfer"     by the transfer path method from the old Gamma, where the value g is known:
                            g(y) + int_y^x (E q) . dl, y the closest point of x on the old Gamma and E q
-                           the extrapolated old discrete gradient.
+                           the extrapolated old discrete gradient. Where no value is known on Gamma
+                           (an interface), the path starts on the old Gamma_h, from the trace uhat.
 
 2D, straight triangles. The two meshes need not have anything in common.
 """
 
 import numpy as np
-from ngsolve import TRIG, VOL, BilinearForm, GridFunction, IntegrationRule, LinearForm, dx
+from ngsolve import (CF, FACET, TRIG, VOL, BilinearForm, FacetFESpace, GridFunction, IntegrationRule, LinearForm, NodeId,
+                     dx, x, y)
 from ngsolve.comp import IntegrationRuleSpace
+
+from .geometry import boundary_ds, boundary_facets
 
 CHUNK = 256             # new triangles handled at once
 SAME = 1e-13            # vertices equal up to SAME * (size of the mesh) are the same
 
 
-def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, data=None):
+def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, data=None, trace=None):
     """Set the GridFunction new, on the elements D_new of its mesh, to the L2 projection of old
     (a GridFunction on the elements D_old of another mesh), continued outside D_old as said above.
 
@@ -33,18 +37,23 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
     (ParametricCurve, ...) or a level set. It chooses the element that is continued: the old one next
     to the point of Gamma closest to the centroid of the new triangle, one for the whole triangle.
     gradient: outside="transfer" only, the discrete gradient of old (a GridFunction, VectorL2 on D_old;
-    minus the flux q = -grad u). data: the value of old on the old Gamma, a function of points
+    minus the flux q = -grad u; with trace also for vector fields, grad u by rows). data: the value of old on the old Gamma, a function of points
     (n, 2) -> (n,); default 0. Scalar fields only.
+    trace: outside="transfer", instead of gamma and data: the old uhat (a GridFunction, FacetFESpace). Each new
+    triangle takes the face F of the old Gamma_h nearest to its centroid: the value at x is uhat(y) +
+    int_y^x (E q) . dl, y the orthogonal projection of x on the line of F, E q from the old element of F.
     Returns the fraction of the area of D_new that D_old did not cover, element by element (ne,).
     """
     if outside not in ("zero", "polynomial", "transfer"):
         raise ValueError(f"carry: outside must be 'zero', 'polynomial' or 'transfer', not {outside!r}")
-    if outside != "zero" and gamma is None:
+    if trace is not None and (outside != "transfer" or gamma is not None or data is not None):
+        raise ValueError("carry: trace belongs to outside='transfer' and replaces gamma and data")
+    if outside != "zero" and gamma is None and trace is None:
         raise ValueError(f"carry: outside={outside!r} needs the old Gamma (gamma=...)")
     if (outside == "transfer") != (gradient is not None):
         raise ValueError("carry: gradient belongs to outside='transfer'")
-    if outside == "transfer" and old.dim != 1:
-        raise ValueError("carry: outside='transfer' is for scalar fields")
+    if outside == "transfer" and old.dim != 1 and trace is None:
+        raise ValueError("carry: outside='transfer' without trace is for scalar fields")
     if old.dim != new.dim:
         raise ValueError(f"carry: old has {old.dim} components, new has {new.dim}")
     O, N = _Triangles(old.space.mesh, D_old), _Triangles(new.space.mesh, D_new)
@@ -53,11 +62,21 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
     rule = IntegrationRule(TRIG, k + kn)
     xi, w = np.array([p[:2] for p in rule.points]), 2 * np.array(rule.weights)      # weights: sum 1
     basis = _Basis(kn)
-    source = None if outside == "zero" else O.next_to(_closest(old.space.mesh, gamma), N.V[N.active].mean(axis=1))
+    centroids = N.V[N.active].mean(axis=1)
+    if outside == "zero":
+        source = None
+    elif trace is not None:
+        k = max(k, trace.space.globalorder)
+        rule = IntegrationRule(TRIG, k + kn)
+        xi, w = np.array([p[:2] for p in rule.points]), 2 * np.array(rule.weights)
+        extension = _FaceTransfer(gradient, trace, O, D_old, k)
+        source = extension.nearest(centroids)
+    else:
+        source = O.next_to(_closest(old.space.mesh, gamma), centroids)
 
     if outside == "polynomial":
         extension = lambda e, X: _at(old, O, e, X)
-    elif outside == "transfer":
+    elif outside == "transfer" and trace is None:
         extension = _Transfer(gradient, O, _closest(old.space.mesh, gamma), data, k)
 
     dofs, uncovered = np.zeros((len(N.V), basis.n, old.dim)), np.zeros(len(N.V))
@@ -151,6 +170,67 @@ class _Transfer:
         for t, w in zip(self.t, self.w):
             u += w * (_at(self.q, self.O, e, Y + t * (X - Y)) * (X - Y)).sum(axis=1)
         return u[:, None]
+
+
+class _FaceTransfer:
+    """trace=uhat: uhat(y) + int_y^x (E q) . dl, y the projection of x on the line of a face of Gamma_h."""
+
+    def __init__(self, gradient, trace, triangles, D, k):
+        mesh = triangles.mesh
+        self.q, self.O = gradient, triangles
+        faces = np.flatnonzero(np.array(list(boundary_facets(mesh, D)[0]), dtype=bool))
+        if not len(faces):
+            raise ValueError("carry: D_old has no face Gamma_h")
+        active = np.zeros(len(triangles.V), dtype=bool)
+        active[triangles.active] = True
+        X = mesh.ngmesh.Coordinates()
+        facets = [mesh.facets[int(f)] for f in faces]
+        ends = np.array([[v.nr for v in f.vertices] for f in facets])
+        self.owner = np.array([next(e.nr for e in f.elements if active[e.nr]) for f in facets])
+        self.a, self.d = X[ends[:, 0], :2], X[ends[:, 1], :2] - X[ends[:, 0], :2]
+        self.length2 = (self.d**2).sum(axis=1)
+        # Legendre coefficients of uhat on the faces, s = (x - a) . d / |d|^2 in (0, 1)
+        P0 = FacetFESpace(mesh, order=0)
+        dofs = np.array([P0.GetDofNrs(NodeId(FACET, int(f)))[0] for f in faces])
+        scale = np.c_[self.d / self.length2[:, None], -(self.a * self.d).sum(axis=1) / self.length2,
+                      1 / np.sqrt(self.length2)]
+        g = [GridFunction(P0) for _ in range(4)]
+        for i in range(4):
+            g[i].vec.FV().NumPy()[dofs] = scale[:, i]
+        t = 2 * (g[0] * x + g[1] * y + g[2]) - 1
+        v, m = P0.TestFunction(), trace.space.globalorder
+        dS = boundary_ds(mesh, D, bonus_intorder=2 * m)
+        legendre = [CF(1), t]
+        for j in range(1, m):
+            legendre.append(((2 * j + 1) * t * legendre[j] - j * legendre[j - 1]) / (j + 1))
+        self.c = np.empty((len(faces), m + 1, trace.dim))
+        for j in range(m + 1):
+            for i in range(trace.dim):
+                f = LinearForm(P0)
+                f += (2 * j + 1) * g[3] * (trace if trace.dim == 1 else trace[i]) * legendre[j] * v * dS
+                f.Assemble()
+                self.c[:, j, i] = f.vec.FV().NumPy()[dofs]
+        t, w = np.polynomial.legendre.leggauss(k // 2 + 1)
+        self.t, self.w = 0.5 * (t + 1), 0.5 * w
+
+    def nearest(self, X):
+        """The face nearest to X (n, 2)."""
+        out = np.zeros(len(X), dtype=int)
+        for s in range(0, len(X), CHUNK):
+            r = X[s:s + CHUNK, None] - self.a
+            t = np.clip((r * self.d).sum(axis=2) / self.length2, 0, 1)
+            out[s:s + CHUNK] = ((r - t[:, :, None] * self.d)**2).sum(axis=2).argmin(axis=1)
+        return out
+
+    def __call__(self, face, X):
+        s = ((X - self.a[face]) * self.d[face]).sum(axis=1) / self.length2[face]
+        Y = self.a[face] + s[:, None] * self.d[face]
+        P = np.polynomial.legendre.legvander(2 * s - 1, self.c.shape[1] - 1)
+        u = np.einsum("nj,nji->ni", P, self.c[face])
+        for t, w in zip(self.t, self.w):
+            L = _at(self.q, self.O, self.owner[face], Y + t * (X - Y)).reshape(len(X), -1, 2)
+            u += w * np.einsum("nij,nj->ni", L, X - Y)
+        return u
 
 
 def _closest(mesh, gamma):

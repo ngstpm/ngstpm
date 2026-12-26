@@ -188,6 +188,11 @@ along the old mesh; the two meshes need nothing in common. With zero in the stri
 increases the L2 norm. 2D, straight triangles. `examples/p_laplacian_tpm.py` uses it for the
 p-Laplacian on a moving disk, with implicit Euler or Douglas-Rachford splitting.
 
+At an interface no value is known on `Gamma`; the path then starts on the old `Gamma_h`,
+`carry(u0, D0, u1, D1, "transfer", gradient=g0, trace=uhat0)`. `examples/moving_interface.py`
+does this for a diffusion interface problem with one universal mesh per side, with or without
+convection, and has order `k + 1` with BDF(`k + 1`) and steps proportional to `h` (computed, not proved).
+
 ### Interface problems
 
 Each side `i` has its own element set `D_i` and its own paths

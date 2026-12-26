@@ -29,9 +29,14 @@ def meshes(maxh1, maxh2):
 
 
 def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, bonus=None, D1=None, D2=None,
-          outer="outer"):
+          outer="outer", reaction=0.0, wind=None, trace_on=2):
     """D1, D2: the element sets of the two sides (default: all of mesh1, mesh2, with Gamma_h^i
-    the boundary "interface" of mesh i); outer: the boundaries of mesh2 where u_2 = g."""
+    the boundary "interface" of mesh i); outer: the boundaries of mesh2 where u_2 = g.
+    reaction, wind: adds reaction*u + wind . grad u to the equation on each side (moving_interface.py);
+    tau_i >= |wind . n|/2 is needed. The flux condition stays the diffusive one: it is right when
+    wind . nubar is the normal speed of Gamma (0 when Gamma is at rest).
+    trace_on: the side whose Gamma_h carries the trace row, the other one carries the flux row. The
+    side with the smaller kappa is the better choice."""
     p1 = transfer_paths(mesh1, phi, D1, facets=mesh1.Boundaries("interface") if D1 is None else None)
     p2 = transfer_paths(mesh2, phi, D2, facets=mesh2.Boundaries("interface") if D2 is None else None)
     D1, D2 = p1.elements, p2.elements
@@ -61,21 +66,27 @@ def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
         lhs += 1/kappa(*X)*q*r*dV - u*div(r)*dV + uhat*(r*n)*dS
         lhs += -q*grad(v)*dV + qhat_n*v*dS
         rhs += f*v*dV
+        lhs += CF(reaction)*u*v*dV
+        if wind is not None:
+            lhs += (wind*grad(u))*v*dV + (wind*n)*(uhat - u)*v*dS     # upwinding is in tau
         lhs += qhat_n*mu*interior_ds(mesh, D)                         # conservativity: interior faces
 
-    # Gamma_h^1, flux:  qhat_1 . nubar - qhat_2 . nubar = gN . nubar  at xbar
-    xbar, nubar = p1.target, p1.target_normal                         # side 1's paths end here
-    qn1 = q1.Extrapolate(xbar)*nubar + tau1*(u1 - uhat1)
-    qn2 = q2.Extrapolate(xbar)*nubar - tau2*(u2.Extrapolate() - uhat2.Extrapolate())
-    lhs += (qn1 - qn2) * mu1 * dI[0]
-    rhs += gN(*xbar) * nubar * mu1 * dI[0]
+    (p_t, mu_t, dI_t), (p_q, mu_q, dI_q) = ((p2, mu2, dI[1]), (p1, mu1, dI[0]))[::1 if trace_on == 2 else -1]
 
-    # Gamma_h^2, trace:  u_1 - u_2 = gD  at xbar
-    xbar = p2.target                                                  # side 2's paths end here
+    # flux row:  qhat_1 . nubar - qhat_2 . nubar = gN . nubar  at xbar (default: on Gamma_h^1)
+    xbar, nubar = p_q.target, p_q.target_normal                       # the paths of that side end here
+    at = lambda i, v: v if p_q is (p1, p2)[i - 1] else v.Extrapolate()
+    qn1 = q1.Extrapolate(xbar)*nubar + tau1*(at(1, u1) - at(1, uhat1))
+    qn2 = q2.Extrapolate(xbar)*nubar - tau2*(at(2, u2) - at(2, uhat2))
+    lhs += (qn1 - qn2) * mu_q * dI_q
+    rhs += gN(*xbar) * nubar * mu_q * dI_q
+
+    # trace row:  u_1 - u_2 = gD  at xbar (default: on Gamma_h^2)
+    xbar = p_t.target
     ub1 = uhat1.Transfer(p1, gradient=-q1/kappa1(*X))
     ub2 = uhat2.Transfer(p2, gradient=-q2/kappa2(*X))
-    lhs += (ub1 - ub2) * mu2 * dI[1]
-    rhs += gD(*xbar) * mu2 * dI[1]
+    lhs += (ub1 - ub2) * mu_t * dI_t
+    rhs += gD(*xbar) * mu_t * dI_t
 
     gfu = I.GridFunction(fes)
     gfu.components[5].Set(g, definedon=mesh2.Boundaries(outer))

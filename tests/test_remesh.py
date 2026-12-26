@@ -6,7 +6,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from ngsolve import CF, L2, GridFunction, InnerProduct, Integrate, VectorL2, dx, sin, sqrt, x, y
+from ngsolve import (CF, L2, FacetFESpace, GridFunction, InnerProduct, Integrate, VectorL2, dx, sin,
+                     sqrt, x, y)
 
 from ngstpm import ParametricCurve, carry, equilateral_mesh, restrict, universal_mesh
 
@@ -134,3 +135,37 @@ def test_p_laplacian_splitting_on_a_fixed_disk():
     """First order in time, and the same limit as without splitting."""
     dr = [example.moving_error(1 / 12, 2, steps, way=0, scheme="dr") for steps in (4, 8)]
     assert log2(dr[0] / dr[1]) > 0.8
+
+
+@pytest.mark.parametrize("which", ["moved", "other"])
+@pytest.mark.parametrize("side", [1, 2])
+@pytest.mark.parametrize("vector", [False, True])
+def test_from_the_trace_exact_on_polynomials(which, side, vector):
+    """outside="transfer" from uhat on the old Gamma_h, for either side of Gamma and vector fields."""
+    k = 2
+    other = equilateral_mesh((-0.3, -0.2), (1.2, 1.3), 1 / 13) if which == "other" and side == 1 else BACKGROUND
+    (m0, D0), (m1, D1) = universal_mesh(BACKGROUND, OLD, side), universal_mesh(other, NEW, side)
+    p = [polynomial(k)(x, y), x * y - 2 * y**2]
+    p, space = (CF(tuple(p)), VectorL2) if vector else (p[0], L2)
+    grad = CF(tuple(p[i].Diff(v) for i in range(2) for v in (x, y))) if vector else CF((p.Diff(x), p.Diff(y)))
+    u, uhat = GridFunction(space(m0, order=k)), GridFunction(FacetFESpace(m0, order=k)**2 if vector else FacetFESpace(m0, order=k))
+    q, new = GridFunction(L2(m0, order=k)**4 if vector else VectorL2(m0, order=k)), GridFunction(space(m1, order=k))
+    u.Set(p)
+    if vector:
+        for i in range(2):
+            uhat.components[i].Set(p[i], dual=True)
+        for i in range(4):
+            q.components[i].Set(grad[i])
+    else:
+        uhat.Set(p, dual=True), q.Set(grad)
+    uncovered = carry(u, D0, new, D1, "transfer", gradient=q, trace=uhat)
+    assert uncovered.max() > 0.1
+    assert norm(new - p, m1, D1) < 1e-12
+
+
+def test_trace_replaces_gamma(meshes):
+    (m0, D0), (m1, D1) = meshes[0], meshes[1]["moved"]
+    u, new, q = GridFunction(L2(m0, order=1)), GridFunction(L2(m1, order=1)), GridFunction(VectorL2(m0, order=1))
+    uhat = GridFunction(FacetFESpace(m0, order=1))
+    with pytest.raises(ValueError, match="trace"):
+        carry(u, D0, new, D1, "transfer", gradient=q, trace=uhat, gamma=OLD)
