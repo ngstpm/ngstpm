@@ -1,0 +1,136 @@
+"""carry (ngstpm.remesh): exactness on polynomials, stability, conservation, and the p-Laplacian on a moving disk."""
+
+import sys
+from math import log2
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ngsolve import CF, L2, GridFunction, InnerProduct, Integrate, VectorL2, dx, sin, sqrt, x, y
+
+from ngstpm import ParametricCurve, carry, equilateral_mesh, restrict, universal_mesh
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
+import p_laplacian_tpm as example  # noqa: E402
+
+BACKGROUND = equilateral_mesh((-0.25, -0.25), (1.25, 1.25), 1 / 16)
+
+
+def disk(cx, cy, R=0.35):
+    return ParametricCurve(lambda t: (cx + R * np.cos(t), cy + R * np.sin(t)))
+
+
+OLD, NEW = disk(0.41, 0.43), disk(0.44, 0.45)
+
+
+def norm(e, mesh, D):
+    return sqrt(Integrate(InnerProduct(e, e) * dx(definedonelements=D, bonus_intorder=8), mesh))
+
+
+@pytest.fixture(scope="module")
+def meshes():
+    other = equilateral_mesh((-0.3, -0.2), (1.2, 1.3), 1 / 13)
+    return universal_mesh(BACKGROUND, OLD), {"moved": universal_mesh(BACKGROUND, NEW), "other": universal_mesh(other, NEW)}
+
+
+def polynomial(k):
+    return lambda X, Y: (X - 0.3)**k + 2 * Y * X**(k - 1) + 1
+
+
+@pytest.mark.parametrize("which", ["moved", "other"])
+@pytest.mark.parametrize("k", [1, 2, 3])
+@pytest.mark.parametrize("outside", ["polynomial", "transfer"])
+def test_exact_on_polynomials(meshes, which, k, outside):
+    (m0, D0), (m1, D1) = meshes[0], meshes[1][which]
+    p = polynomial(k)
+    u, new = GridFunction(restrict(L2(m0, order=k), D0)), GridFunction(restrict(L2(m1, order=k), D1))
+    u.Set(p(x, y), definedonelements=D0)
+    extra = {}
+    if outside == "transfer":
+        q = GridFunction(restrict(VectorL2(m0, order=k), D0))
+        q.Set(CF((p(x, y).Diff(x), p(x, y).Diff(y))), definedonelements=D0)
+        extra = dict(gradient=q, data=lambda Y: p(Y[:, 0], Y[:, 1]))
+    uncovered = carry(u, D0, new, D1, outside, gamma=OLD, **extra)
+    assert uncovered.max() > 0.1                                  # there is something to continue
+    assert norm(new - p(x, y), m1, D1) < 1e-12
+
+
+@pytest.mark.parametrize("which", ["moved", "other"])
+@pytest.mark.parametrize("space", [L2, VectorL2])
+def test_zero_extension_is_a_projection(meshes, which, space):
+    """Random data: the norm does not grow, and the integral over the common part is kept."""
+    (m0, D0), (m1, D1) = meshes[0], meshes[1][which]
+    u, new = GridFunction(restrict(space(m0, order=2), D0)), GridFunction(restrict(space(m1, order=2), D1))
+    u.vec.FV().NumPy()[:] = np.random.default_rng(0).normal(size=len(u.vec))
+    uncovered = carry(u, D0, new, D1)
+    assert norm(new, m1, D1) < norm(u, m0, D0)
+    back = GridFunction(u.space)
+    carry(new, D1, back, D0)                                      # (P u, v) = (u, P v), P the zero extension
+    a = Integrate(InnerProduct(back, u) * dx(definedonelements=D0), m0)
+    assert a == pytest.approx(norm(new, m1, D1)**2, rel=1e-11)
+    area = lambda m, D: Integrate(CF(1) * dx(definedonelements=D), m)
+    ne = Integrate(CF(1) * dx(definedonelements=D1), m1, element_wise=True).NumPy()
+    assert 0 < uncovered @ ne < area(m1, D1)
+
+
+def test_unchanged_mesh_is_a_copy(meshes):
+    (m0, D0) = meshes[0]
+    u = GridFunction(restrict(L2(m0, order=3), D0))
+    u.vec.FV().NumPy()[:] = np.random.default_rng(1).normal(size=len(u.vec))
+    new = GridFunction(u.space)
+    assert carry(u, D0, new, D0).max() == 0
+    assert np.abs(new.vec.FV().NumPy() - u.vec.FV().NumPy()).max() < 1e-12
+
+
+def test_order_of_the_extension(meshes):
+    """The transfer from Gamma continues a smooth field to order k + 1."""
+    f = lambda X, Y, lib: lib.sin(4 * X) * lib.cos(3 * Y)
+    import ngsolve
+    errors = []
+    for h in (1 / 12, 1 / 24):
+        m0, D0 = universal_mesh(equilateral_mesh((-0.25, -0.25), (1.25, 1.25), h), OLD)
+        m1, D1 = universal_mesh(equilateral_mesh((-0.25, -0.25), (1.25, 1.25), h), disk(0.41 + h / 2, 0.43))
+        u, q = GridFunction(restrict(L2(m0, order=2), D0)), GridFunction(restrict(VectorL2(m0, order=2), D0))
+        uex = f(x, y, ngsolve)
+        u.Set(uex, definedonelements=D0)
+        q.Set(CF((uex.Diff(x), uex.Diff(y))), definedonelements=D0)
+        new = GridFunction(restrict(L2(m1, order=2), D1))
+        carry(u, D0, new, D1, "transfer", gamma=OLD, gradient=q, data=lambda Y: f(Y[:, 0], Y[:, 1], np))
+        errors.append(norm(new - uex, m1, D1))
+    assert log2(errors[0] / errors[1]) > 2.7
+
+
+def test_arguments(meshes):
+    (m0, D0), (m1, D1) = meshes[0], meshes[1]["moved"]
+    u, new = GridFunction(restrict(L2(m0, order=1), D0)), GridFunction(restrict(L2(m1, order=1), D1))
+    with pytest.raises(ValueError, match="needs the old Gamma"):
+        carry(u, D0, new, D1, "polynomial")
+    with pytest.raises(ValueError, match="gradient"):
+        carry(u, D0, new, D1, "transfer", gamma=OLD)
+    with pytest.raises(ValueError, match="outside"):
+        carry(u, D0, new, D1, "nothing")
+
+
+# the p-Laplacian. expected: the code of the paper runs (plap_moving.py, plap_moving_dr.py), same disk, h and steps, on
+# another background mesh. On the same one "euler", "zero" and "dr" agree in all printed digits; "euler", "transfer"
+# differs by 0.2 %, because that code extends by zero in the first step.
+
+@pytest.mark.parametrize("p, k", [(3.0, 1), (3.0, 2), (4.0, 1)])
+def test_p_laplacian_steady(p, k):
+    e = [example.steady_errors(h, k, p) for h in (1 / 8, 1 / 16, 1 / 32)]
+    for i in (0, 1):
+        assert log2(e[1][i] / e[2][i]) > k + 0.75
+
+
+@pytest.mark.parametrize("scheme, outside, expected", [("euler", "zero", (1.557e-3, 7.905e-4)),
+                                                       ("euler", "transfer", (1.592e-3, 7.958e-4)),
+                                                       ("dr", "transfer", (2.381e-3, 8.891e-4))])
+def test_p_laplacian_moving_disk(scheme, outside, expected):
+    e = [example.moving_error(1 / 12, 2, steps, scheme=scheme, outside=outside) for steps in (4, 8)]
+    assert e == pytest.approx(expected, rel=0.02)
+
+
+def test_p_laplacian_splitting_on_a_fixed_disk():
+    """First order in time, and the same limit as without splitting."""
+    dr = [example.moving_error(1 / 12, 2, steps, way=0, scheme="dr") for steps in (4, 8)]
+    assert log2(dr[0] / dr[1]) > 0.8

@@ -170,6 +170,24 @@ and pass the two paths to `pair`.
 - `snapped_domains` differs: it moves all the vertices of the cut elements onto `Gamma` and
   drops those elements.
 
+### Moving domains
+
+At every time step the background mesh is fitted to the new `Gamma`, and the
+old solution has to be brought to the new `D_h`, which also covers a strip
+that the old one did not:
+
+```python
+mesh1, D1 = universal_mesh(background, gamma1)
+carry(u0, D0, u1, D1)                                                  # zero in the strip
+carry(u0, D0, u1, D1, "polynomial", gamma=gamma0)                      # the polynomial of the old element there
+carry(u0, D0, u1, D1, "transfer", gamma=gamma0, gradient=q0, data=g)   # transfer path from the old Gamma, u0 = g
+```
+
+`carry` is the L2 projection, integrated exactly by cutting the new triangles
+along the old mesh; the two meshes need nothing in common. With zero in the strip it never
+increases the L2 norm. 2D, straight triangles. `examples/p_laplacian_tpm.py` uses it for the
+p-Laplacian on a moving disk, with implicit Euler or Douglas-Rachford splitting.
+
 ### Interface problems
 
 Each side `i` has its own element set `D_i` and its own paths

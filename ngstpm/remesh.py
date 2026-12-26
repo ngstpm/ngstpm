@@ -1,0 +1,250 @@
+"""Moving domains: a field of the old mesh brought to the new one.
+
+    carry(old, D_old, new, D_new)      new := L2 projection of old, on every element of D_new.
+
+The integrals are exact: every new triangle is cut along the triangles of the old mesh. The new
+D_h also covers a strip that the old one did not (next to an advancing Gamma), where old has to
+be continued:
+
+    outside="zero"         by zero. The projection then never increases the L2 norm;
+    outside="polynomial"   by the polynomial of the old element next to the strip;
+    outside="transfer"     by the transfer path method from the old Gamma, where the value g is known:
+                           g(y) + int_y^x (E q) . dl, y the closest point of x on the old Gamma and E q
+                           the extrapolated old discrete gradient.
+
+2D, straight triangles. The two meshes need not have anything in common.
+"""
+
+import numpy as np
+from ngsolve import TRIG, VOL, BilinearForm, GridFunction, IntegrationRule, LinearForm, dx
+from ngsolve.comp import IntegrationRuleSpace
+
+CHUNK = 256             # new triangles handled at once
+SAME = 1e-13            # vertices equal up to SAME * (size of the mesh) are the same
+
+
+def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, data=None):
+    """Set the GridFunction new, on the elements D_new of its mesh, to the L2 projection of old
+    (a GridFunction on the elements D_old of another mesh), continued outside D_old as said above.
+
+    old, new: L2 or VectorL2 spaces, restricted to D_old and D_new or not; new needs all its dofs on an
+    element to itself.
+    gamma: the old Gamma, for outside="polynomial" and "transfer", an explicit geometry
+    (ParametricCurve, ...) or a level set. It chooses the element that is continued: the old one next
+    to the point of Gamma closest to the centroid of the new triangle, one for the whole triangle.
+    gradient: outside="transfer" only, the discrete gradient of old (a GridFunction, VectorL2 on D_old;
+    minus the flux q = -grad u). data: the value of old on the old Gamma, a function of points
+    (n, 2) -> (n,); default 0. Scalar fields only.
+    Returns the fraction of the area of D_new that D_old did not cover, element by element (ne,).
+    """
+    if outside not in ("zero", "polynomial", "transfer"):
+        raise ValueError(f"carry: outside must be 'zero', 'polynomial' or 'transfer', not {outside!r}")
+    if outside != "zero" and gamma is None:
+        raise ValueError(f"carry: outside={outside!r} needs the old Gamma (gamma=...)")
+    if (outside == "transfer") != (gradient is not None):
+        raise ValueError("carry: gradient belongs to outside='transfer'")
+    if outside == "transfer" and old.dim != 1:
+        raise ValueError("carry: outside='transfer' is for scalar fields")
+    if old.dim != new.dim:
+        raise ValueError(f"carry: old has {old.dim} components, new has {new.dim}")
+    O, N = _Triangles(old.space.mesh, D_old), _Triangles(new.space.mesh, D_new)
+    k = max(old.space.globalorder, 0 if gradient is None else gradient.space.globalorder + 1)
+    kn = new.space.globalorder
+    rule = IntegrationRule(TRIG, k + kn)
+    xi, w = np.array([p[:2] for p in rule.points]), 2 * np.array(rule.weights)      # weights: sum 1
+    basis = _Basis(kn)
+    source = None if outside == "zero" else O.next_to(_closest(old.space.mesh, gamma), N.V[N.active].mean(axis=1))
+
+    if outside == "polynomial":
+        extension = lambda e, X: _at(old, O, e, X)
+    elif outside == "transfer":
+        extension = _Transfer(gradient, O, _closest(old.space.mesh, gamma), data, k)
+
+    dofs, uncovered = np.zeros((len(N.V), basis.n, old.dim)), np.zeros(len(N.V))
+    for start in range(0, len(N.active), CHUNK):
+        el = N.active[start:start + CHUNK]                                         # new triangles
+        i, o, T = _pieces(N, O, el)
+        area = _area(T) / _area(N.V[el])[i]                                        # relative to the new triangle
+        X = np.einsum("qv,pvi->pqi", _bary(xi), T).reshape(-1, 2)
+        own, into = np.repeat(o, len(w)), np.repeat(i, len(w))
+        weight, phi = (area[:, None] * w).reshape(-1, 1), basis(N.reference(el[into], X))
+        value = _at(old, O, own, X)
+        rest = 1 - np.bincount(i, area, len(el))
+        rest[rest < 1e-11] = 0
+        if source is not None:                                                     # E on K, minus E on the covered part
+            src = source[start:start + CHUNK]
+            open_ = rest > 0
+            use = open_[into]
+            if use.any():
+                value[use] -= extension(src[into[use]], X[use])
+            j = np.repeat(np.flatnonzero(open_), len(w))
+            Y = np.einsum("qv,pvi->pqi", _bary(xi), N.V[el[open_]]).reshape(-1, 2)
+            if len(j):
+                value, phi = np.vstack((value, extension(src[j], Y))), np.vstack((phi, basis(N.reference(el[j], Y))))
+                weight, into = np.vstack((weight, np.tile(w, open_.sum())[:, None])), np.r_[into, j]
+        c = np.zeros((len(el), basis.n, old.dim))
+        np.add.at(c, into, weight[:, :, None] * phi[:, :, None] * value[:, None, :])
+        dofs[el], uncovered[el] = c, rest
+    _set(new, D_new, basis, dofs, 2 * kn)
+    return uncovered
+
+
+class _Triangles:
+    """A mesh as arrays: V (ne, 3, 2) the vertices in the order of the reference triangle, active the
+    numbers of the elements D."""
+
+    def __init__(self, mesh, D):
+        E, X = mesh.ngmesh.Elements2D().NumPy(), mesh.ngmesh.Coordinates()
+        if mesh.dim != 2 or len(X) != mesh.nv or not (E["np"] == 3).all():
+            raise ValueError("carry: 2D meshes of straight triangles only")
+        self.mesh, self.V = mesh, X[E["nodes"][:, :3].astype(int) - 1][:, :, :2]
+        self.active = np.flatnonzero(np.array(list(D), dtype=bool))
+        self.inverse = np.linalg.inv(np.stack((self.V[:, 0] - self.V[:, 2], self.V[:, 1] - self.V[:, 2]), axis=2))
+
+    def reference(self, e, X):
+        """Reference coordinates (n, 2) in the elements e (n,) of the points X (n, 2)."""
+        return np.einsum("nij,nj->ni", self.inverse[e], X - self.V[e, 2])
+
+    def next_to(self, closest, X):
+        """The active element that contains, or is nearest to, the point of Gamma closest to X (n, 2)."""
+        Y, a = closest(X), self.active
+        if np.isnan(Y).any():
+            raise RuntimeError(f"carry: no closest point of the old Gamma found for {X[np.isnan(Y).any(axis=1)][0]}")
+        out = np.zeros(len(Y), dtype=int)
+        for s in range(0, len(Y), CHUNK):
+            l = np.einsum("eij,nej->nei", self.inverse[a], Y[s:s + CHUNK, None] - self.V[a, 2])
+            out[s:s + CHUNK] = a[np.minimum(l.min(axis=2), 1 - l.sum(axis=2)).argmax(axis=1)]
+        return out
+
+
+class _Basis:
+    """Orthonormal polynomials of degree <= k on the reference triangle (measure of total mass 1)."""
+
+    def __init__(self, k):
+        self.k, self.n = k, (k + 1) * (k + 2) // 2
+        rule = IntegrationRule(TRIG, 2 * k)
+        self.C = np.eye(self.n)
+        for _ in range(2):                                                         # twice: round-off
+            P = self(np.array([p[:2] for p in rule.points]))
+            G = P.T @ (2 * np.array(rule.weights)[:, None] * P)
+            self.C = np.linalg.solve(np.linalg.cholesky(G), self.C.T).T
+
+    def __call__(self, xi):
+        a, b = (np.polynomial.legendre.legvander(2 * xi[:, i] - 1, self.k) for i in (0, 1))
+        P = np.stack([a[:, i] * b[:, j] for i in range(self.k + 1) for j in range(self.k + 1 - i)], axis=1)
+        return P @ self.C
+
+
+class _Transfer:
+    """outside="transfer": g(y) + int_y^x (E q) . dl with the polynomial E q of the given element."""
+
+    def __init__(self, gradient, triangles, closest, data, k):
+        self.q, self.O, self.closest, self.data = gradient, triangles, closest, data
+        t, w = np.polynomial.legendre.leggauss(k // 2 + 1)
+        self.t, self.w = 0.5 * (t + 1), 0.5 * w
+
+    def __call__(self, e, X):
+        Y = self.closest(X)
+        if np.isnan(Y).any():
+            raise RuntimeError(f"carry: no closest point of the old Gamma found for {X[np.isnan(Y).any(axis=1)][0]}")
+        u = np.zeros(len(X)) if self.data is None else np.array(self.data(Y), dtype=float)
+        for t, w in zip(self.t, self.w):
+            u += w * (_at(self.q, self.O, e, Y + t * (X - Y)) * (X - Y)).sum(axis=1)
+        return u[:, None]
+
+
+def _closest(mesh, gamma):
+    if hasattr(gamma, "closest"):
+        return lambda X: np.asarray(gamma.closest(X)[0])
+    from .universal import _LevelSet
+    level_set = _LevelSet(mesh, gamma)
+    return lambda X: level_set.closest(X)[0]
+
+
+def _bary(xi):
+    return np.column_stack((xi, 1 - xi.sum(axis=1)))
+
+
+def _at(gf, triangles, e, X):
+    """The polynomials of gf on the elements e (n,) at the points X (n, 2), inside or not: (n, dim)."""
+    if not len(X):
+        return np.zeros((0, gf.dim))
+    mesh, xi = triangles.mesh, triangles.reference(e, X)
+    c = triangles.V[triangles.active[0]].mean(axis=0)
+    points = np.repeat(np.atleast_1d(mesh(np.array([c[0]]), np.array([c[1]]))), len(X))
+    points["x"], points["y"], points["nr"] = xi[:, 0], xi[:, 1], e
+    return np.asarray(gf(points)).reshape(len(X), gf.dim)
+
+
+def _area(T):
+    a, b = T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]
+    return 0.5 * np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+
+
+def _pieces(N, O, el):
+    """The intersections of the new triangles el with the active old ones, cut into triangles:
+    index into el (p,), old element (p,), vertices (p, 3, 2)."""
+    A, B = N.V[el], O.V[O.active]
+    size = SAME * np.abs(O.V).max()
+    same = np.zeros(len(el), dtype=bool)
+    if len(N.V) == len(O.V):                                                       # moved copy of the old mesh
+        is_old = np.zeros(len(O.V), dtype=bool)
+        is_old[O.active] = True
+        same = is_old[el] & (np.abs(A - O.V[el]) <= size).all(axis=(1, 2))
+    lo, hi = B.min(axis=1), B.max(axis=1)
+    a0, a1 = A.min(axis=1), A.max(axis=1)
+    hit = ((lo[None] < a1[:, None]) & (hi[None] > a0[:, None])).all(axis=2) & ~same[:, None]
+    i, j = np.nonzero(hit)
+    P, m = _clip(A[i], B[j])
+    ks, ts = [np.flatnonzero(same)], [A[same]]
+    os = [el[same]]
+    for v in range(1, P.shape[1] - 1):                                             # fan from the vertex 0
+        go = m > v + 1
+        T = np.stack((P[go, 0], P[go, v], P[go, v + 1]), axis=1)
+        big = _area(T) > 1e-14 * _area(A[i[go]])
+        ks.append(i[go][big]), ts.append(T[big]), os.append(O.active[j[go][big]])
+    return np.concatenate(ks), np.concatenate(os), np.concatenate(ts)
+
+
+def _clip(A, B):
+    """The convex polygons A[n] cap B[n] (triangles): vertices (n, m, 2), and their number (n,)."""
+    n = len(A)
+    P, count = A, np.full(n, 3)
+    cross = lambda a, b: a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+    turn = np.sign(cross(B[:, 1] - B[:, 0], B[:, 2] - B[:, 0]))
+    for v in range(3):
+        a, b = B[:, v], B[:, (v + 1) % 3]
+        m = P.shape[1]
+        d = turn[:, None] * cross((b - a)[:, None], P - a[:, None])                # > 0: inside
+        valid = np.arange(m) < count[:, None]
+        nxt = np.where(np.arange(m) + 1 < count[:, None], np.arange(m) + 1, 0)
+        Q, e = np.take_along_axis(P, nxt[:, :, None], axis=1), np.take_along_axis(d, nxt, axis=1)
+        cuts = valid & (d * e < 0)
+        t = np.divide(d, d - e, out=np.zeros_like(d), where=cuts)
+        out = np.stack((P, P + t[:, :, None] * (Q - P)), axis=2).reshape(n, 2 * m, 2)
+        keep = np.stack((valid & (d >= 0), cuts), axis=2).reshape(n, 2 * m)
+        order = np.argsort(~keep, axis=1, kind="stable")
+        count = keep.sum(axis=1)
+        P = np.take_along_axis(out, order[:, :, None], axis=1)[:, :max(count.max(initial=0), 1)]
+    return P, count
+
+
+def _set(new, D_new, basis, dofs, order):
+    """new := the piecewise polynomial with the coefficients dofs (ne, n, dim), on D_new."""
+    mesh, V = new.space.mesh, new.space
+    irs = IntegrationRuleSpace(mesh, order=order)
+    rules = irs.GetIntegrationRules()
+    xi = np.array([p[:2] for p in rules[TRIG].points])
+    values = np.einsum("qj,ejd->eqd", basis(xi), dofs)
+    where = np.array([list(irs.GetDofNrs(el)) for el in mesh.Elements(VOL)])
+    fields = []
+    for d in range(new.dim):
+        fields.append(GridFunction(irs))
+        fields[-1].vec.FV().NumPy()[where.ravel()] = values[:, :, d].ravel()
+    u, v = V.TnT()
+    dV = dx(definedonelements=D_new, intrules=rules)
+    M, f = BilinearForm(V), LinearForm(V)
+    M += (u * v) * dV
+    f += (fields[0] * v if new.dim == 1 else sum(fields[d] * v[d] for d in range(new.dim))) * dV
+    M.Assemble(), f.Assemble()
+    new.vec.data = M.mat.Inverse(V.FreeDofs(), inverse="sparsecholesky") * f.vec

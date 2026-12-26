@@ -28,6 +28,8 @@ the band up to Gamma (matplotlib, 2D).
 universal_mesh(mesh, phi) fits a background mesh of acute triangles to Gamma by
 moving vertices (module ngstpm.universal), universal_domains(mesh, phi) for both
 sides at once; equilateral_mesh(p0, p1, maxh) is such a background mesh.
+carry(old, D_old, new, D_new) brings a field to the mesh of the next time step (module
+ngstpm.remesh), by L2 projection, and beyond the old Gamma by zero or along transfer paths.
 """
 
 import ngsolve  # noqa: F401  (registers the NGSolve types used by _ngstpm)
@@ -43,12 +45,13 @@ from .snapping import mesh_snapping
 from .interface import Interface, pair
 from .paths import TransferPath, normal, transfer_paths
 from .plot import plot
+from .remesh import carry
 from .universal import equilateral_mesh, universal_domains, universal_mesh
 
 __all__ = ["BSplineCurve", "Interface", "ParametricCurve", "PointCloud", "TransferPath", "boundary_ds",
            "boundary_facets", "extended_elements", "interior_ds", "mesh_snapping", "normal", "pair", "plot", "restrict", "shifted_eval", "snapped_domains",
            "transfer_paths", "unfitted_domain"]
-__all__ += ["equilateral_mesh", "universal_domains", "universal_mesh"]
+__all__ += ["carry", "equilateral_mesh", "universal_domains", "universal_mesh"]
 
 
 def shifted_eval(f, back=None, forth=None):
