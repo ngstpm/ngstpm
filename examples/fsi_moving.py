@@ -27,6 +27,9 @@ The step to t_n, BDF2 (BDF1 for the first one if only the state at t = 0 is know
 Take the solid one degree higher than the fluid, orders = (k + 1, k): refitting the solid mesh changes its error,
 and with equal degrees that limits the fluid gradient. tau_F has to be larger than rho_F |u - w|/2.
 
+Starting from the state at t = 0 alone, the BDF1 step leaves an error of size dt^2 in det F that does not decay
+(F has no equation that restores it), and lambda multiplies it in the pressure: give the history if it is known.
+
 What was found with the numpy code this follows (and is kept here): the old fields have to be integrated exactly
 over the intersections of the meshes and projected on polynomials before they enter the law. Not covered:
 corners of Gamma, contact, 3D. No proof.

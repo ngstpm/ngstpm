@@ -23,9 +23,8 @@ displacement since the old time (feet of particle paths, or a motion that follow
 """
 
 import numpy as np
-from ngsolve import (CF, FACET, TRIG, VOL, BilinearForm, FacetFESpace, GridFunction, InnerProduct, IntegrationRule,
-                     LinearForm, NodeId,
-                     dx, x, y)
+from ngsolve import (CF, FACET, TRIG, VOL, BilinearForm, BitArray, FacetFESpace, GridFunction, InnerProduct,
+                     IntegrationRule, LinearForm, NodeId, dx, x, y)
 from ngsolve.comp import IntegrationRuleSpace
 
 from .geometry import boundary_ds, boundary_facets
@@ -46,14 +45,15 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
     to the point of Gamma closest to the centroid of the new triangle, one for the whole triangle.
     Optional for "polynomial": without it, the old element of the face of Gamma_h nearest to the centroid.
     gradient: outside="transfer" only, the discrete gradient of old (a GridFunction, VectorL2 on D_old;
-    minus the flux q = -grad u; with trace also for vector fields, grad u by rows). data: the value of old on the old Gamma, a function of points
+    minus the flux q = -grad u; with trace also for vector fields, grad u by rows).
+    data: the value of old on the old Gamma, a function of points
     (n, 2) -> (n,); default 0. Scalar fields only.
     trace: outside="transfer", instead of gamma and data: the old uhat (a GridFunction, FacetFESpace). Each new
     triangle takes the face F of the old Gamma_h nearest to its centroid: the value at x is uhat(y) +
     int_y^x (E q) . dl, y the orthogonal projection of x on the line of F, E q from the old element of F.
     shift: a vector GridFunction d on the new mesh, polynomial on each element. The triangles with the
     vertices x - d(x) are cut along the old mesh; exact if d is linear on each element (else a point
-    near an old edge may take the polynomial of the neighbour).
+    near an old edge may take the polynomial of the neighbour, and the quadrature is not exact).
     Returns the fraction of the area of D_new that D_old did not cover, element by element (ne,).
     """
     if outside not in ("zero", "polynomial", "transfer"):
@@ -106,7 +106,7 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
         area = _area(T) / _area(V[el])[i]                                          # relative to the new triangle
         X = np.einsum("qv,pvi->pqi", _bary(xi), T).reshape(-1, 2)
         own, into = np.repeat(o, len(w)), np.repeat(i, len(w))
-        if shift is not None:                                                      # back to the new triangle, then x - d(x)
+        if shift is not None:                                                  # back to the new triangle, then x - d(x)
             T = np.einsum("pqv,pvi->pqi", _bary_in(V[el[into]], X)[:, None], N.V[el[into]])[:, 0]
             X, ref = T - _at(shift, N, el[into], T), N.reference(el[into], T)
         else:
@@ -402,4 +402,11 @@ def _set(new, D_new, basis, dofs, order):
     M += InnerProduct(u, v) * dV
     f += InnerProduct(fields[0] if new.dim == 1 else CF(tuple(fields), dims=tuple(v.dims)), v) * dV
     M.Assemble(), f.Assemble()
-    new.vec.data = M.mat.Inverse(V.FreeDofs(), inverse="sparsecholesky") * f.vec
+    on, free = BitArray(V.ndof), V.FreeDofs()                                      # V may have dofs outside D_new: 0 there
+    on.Clear()
+    for el in mesh.Elements(VOL):
+        if D_new[el.nr]:
+            for i in V.GetDofNrs(el):
+                if free[i]:
+                    on.Set(i)
+    new.vec.data = M.mat.Inverse(on, inverse="sparsecholesky") * f.vec

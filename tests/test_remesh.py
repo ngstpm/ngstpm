@@ -204,3 +204,11 @@ def test_values_and_on_gamma():
     X = np.column_stack((0.41 + 0.35 * np.cos(t), 0.43 + 0.35 * np.sin(t)))
     for v in (values(u, D0, X), on_gamma(X, D0, uhat, g)):
         assert abs(v[:, 0] - p(X[:, 0], X[:, 1])).max() < 1e-12
+
+
+def test_whole_space_is_zero_outside():
+    (m0, D0), (m1, D1) = universal_mesh(BACKGROUND, OLD), universal_mesh(BACKGROUND, NEW)
+    u, new = GridFunction(VectorL2(m0, order=1)), GridFunction(VectorL2(m1, order=1))
+    u.Set(CF((1, x)))
+    carry(u, D0, new, D1)
+    assert np.isfinite(new.vec.FV().NumPy()).all() and norm(new, m1, ~D1) == 0
