@@ -34,24 +34,24 @@ ngstpm.remesh), by L2 projection, and beyond the old Gamma by zero or along tran
 
 import ngsolve  # noqa: F401  (registers the NGSolve types used by _ngstpm)
 import numpy as np
-from ngsolve import CF, Cof, CoefficientFunction, Id, InnerProduct, specialcf, x, y, z
+from ngsolve import BitArray, CF, Cof, CoefficientFunction, Id, InnerProduct, specialcf, x, y, z
 from ngsolve.comp import ProxyFunction
 
 from ._ngstpm import ComponentSpace, Extrapolate, Leaves, OwnElements, SideEval
 from .curves import BSplineCurve, ParametricCurve, PointCloud
 from .extended import extended_elements
-from .geometry import boundary_ds, boundary_facets, interior_ds, restrict, snapped_domains, unfitted_domain
+from .geometry import boundary_ds, boundary_facets, facet_set, interior_ds, restrict, snapped_domains, unfitted_domain
 from .snapping import mesh_snapping
 from .interface import Interface, pair
 from .paths import TransferPath, normal, transfer_paths
 from .plot import plot
-from .remesh import carry
+from .remesh import carry, on_gamma, values
 from .universal import equilateral_mesh, universal_domains, universal_mesh
 
 __all__ = ["BSplineCurve", "Interface", "ParametricCurve", "PointCloud", "TransferPath", "boundary_ds",
            "boundary_facets", "extended_elements", "interior_ds", "mesh_snapping", "normal", "pair", "plot", "restrict", "shifted_eval", "snapped_domains",
            "transfer_paths", "unfitted_domain"]
-__all__ += ["carry", "equilateral_mesh", "universal_domains", "universal_mesh"]
+__all__ += ["carry", "equilateral_mesh", "on_gamma", "values", "universal_domains", "universal_mesh"]
 
 
 def shifted_eval(f, back=None, forth=None):
@@ -99,11 +99,19 @@ def _extrapolate(self, target=None, *, side=None):
 
 def _check_side(proxy, path):
     """Raise unless the space of the trial function has all its dofs on every
-    element of the path, on the path's mesh. Returns that space."""
+    element of the path that has a face on Gamma_h, on the path's mesh. Returns that space."""
     space = ComponentSpace(proxy)
     if space.mesh is not path.mesh:
         raise ValueError("path and trial function on different meshes")
     missing = path.elements & ~OwnElements(proxy)
+    if missing.NumSet() and getattr(path, "facets", None) is not None:    # a space on the elements at Gamma_h only is fine
+        gamma, at_gamma = facet_set(path.mesh, path.facets), BitArray(path.mesh.ne)
+        at_gamma.Clear()
+        for f in path.mesh.facets:
+            if gamma[f.nr]:
+                for e in f.elements:
+                    at_gamma.Set(e.nr)
+        missing &= at_gamma
     if missing.NumSet():
         raise ValueError(f"path and trial function on different sides: the space has no dofs on "
                          f"{missing.NumSet()} elements of the path")

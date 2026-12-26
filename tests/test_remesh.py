@@ -6,10 +6,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from ngsolve import (CF, L2, FacetFESpace, GridFunction, InnerProduct, Integrate, VectorL2, dx, sin,
+from ngsolve import (CF, H1, L2, FacetFESpace, GridFunction, InnerProduct, Integrate, VectorL2, dx, sin,
                      sqrt, x, y)
 
-from ngstpm import ParametricCurve, carry, equilateral_mesh, restrict, universal_mesh
+from ngstpm import ParametricCurve, carry, equilateral_mesh, on_gamma, restrict, universal_mesh, values
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
 import p_laplacian_tpm as example  # noqa: E402
@@ -105,7 +105,7 @@ def test_arguments(meshes):
     (m0, D0), (m1, D1) = meshes[0], meshes[1]["moved"]
     u, new = GridFunction(restrict(L2(m0, order=1), D0)), GridFunction(restrict(L2(m1, order=1), D1))
     with pytest.raises(ValueError, match="needs the old Gamma"):
-        carry(u, D0, new, D1, "polynomial")
+        carry(u, D0, new, D1, "transfer", gradient=u)
     with pytest.raises(ValueError, match="gradient"):
         carry(u, D0, new, D1, "transfer", gamma=OLD)
     with pytest.raises(ValueError, match="outside"):
@@ -169,3 +169,38 @@ def test_trace_replaces_gamma(meshes):
     uhat = GridFunction(FacetFESpace(m0, order=1))
     with pytest.raises(ValueError, match="trace"):
         carry(u, D0, new, D1, "transfer", gradient=q, trace=uhat, gamma=OLD)
+
+
+def test_shift_exact_on_polynomials():
+    """new(x) = old(x - d(x)): exact for d affine on each element, and for d quadratic inside one old polynomial."""
+    m0, D0 = universal_mesh(BACKGROUND, OLD)
+    m1, D1 = universal_mesh(BACKGROUND, NEW)
+    p = polynomial(2)
+    u, new = GridFunction(L2(m0, order=2)), GridFunction(L2(m1, order=2))
+    u.Set(p(x, y))
+    d = GridFunction(H1(m1, order=1)**2)                          # takes the new Gamma back to the old one, continuous
+    d.Set(CF((0.03 + 0.1 * (x - 0.44), 0.02 - 0.2 * (y - 0.45))))
+    d.components[0].vec.FV().NumPy()[:] += 0.003 * np.random.default_rng(0).uniform(-1, 1, len(d.components[0].vec))
+    uncovered = carry(u, D0, new, D1, "polynomial", shift=d)
+    assert 0 < uncovered.max()                                    # the shifted D_1 is not inside the old one
+    exact = GridFunction(L2(m1, order=2))
+    exact.Set(p(x - d[0], y - d[1]))
+    assert norm(new - exact, m1, D1) < 1e-12
+    q = GridFunction(VectorL2(m1, order=2))
+    q.Set(CF((0.03 + 0.2 * (x - 0.4)**2, 0.02 - 0.1 * x * y)))
+    carry(u, D0, new, D1, "polynomial", shift=q)
+    r = p(x - q[0], y - q[1])
+    P = GridFunction(L2(m1, order=2))
+    P.Set(r, bonus_intorder=4)
+    assert norm(new - P, m1, D1) < 1e-6                           # the rule of carry is of degree 4, r of degree 4
+
+
+def test_values_and_on_gamma():
+    m0, D0 = universal_mesh(BACKGROUND, OLD)
+    p = polynomial(3)
+    u, g, uhat = GridFunction(L2(m0, order=3)), GridFunction(VectorL2(m0, order=2)), GridFunction(FacetFESpace(m0, order=3))
+    u.Set(p(x, y)), g.Set(CF((p(x, y).Diff(x), p(x, y).Diff(y)))), uhat.Set(p(x, y), dual=True)
+    t = np.linspace(0, 2 * np.pi, 50)
+    X = np.column_stack((0.41 + 0.35 * np.cos(t), 0.43 + 0.35 * np.sin(t)))
+    for v in (values(u, D0, X), on_gamma(X, D0, uhat, g)):
+        assert abs(v[:, 0] - p(X[:, 0], X[:, 1])).max() < 1e-12

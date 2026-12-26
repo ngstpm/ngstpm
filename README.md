@@ -193,6 +193,12 @@ At an interface no value is known on `Gamma`; the path then starts on the old `G
 does this for a diffusion interface problem with one universal mesh per side, with or without
 convection, and has order `k + 1` with BDF(`k + 1`) and steps proportional to `h` (computed, not proved).
 
+`carry(..., shift=d)` takes the old values along moving points, `new(x) = old(x - d(x))`: particle
+paths, or a motion that follows `Gamma`. `on_gamma` gives the values of a solution on `Gamma`, `values`
+a field at any points. `examples/fsi_moving.py` builds the moving-domain FSI scheme from these: a
+hyperelastic solid (any law `sigma(F)`) and Navier-Stokes in Eulerian coordinates, one universal mesh per
+side, BDF2, one linear system per step. Smooth interfaces only; order 2 in time computed, no proof.
+
 ### Interface problems
 
 Each side `i` has its own element set `D_i` and its own paths
