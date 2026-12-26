@@ -38,7 +38,7 @@ area / full; 2.84, 7.86, 29.38 for area / half; 8.41, 43.19, > 200 for diameter 
 4414266-72): D_s = 75 %, Re = 100, 200, 500: 22.49, 29.65, 43.19 (k = 2, hnear 0.05), 22.61,
 30.06, 44.91 (k = 2, 0.025), 22.88, 30.51, 46.21 (k = 3, 0.025); D_s = 25, 50 %, k = 2, 0.025:
 3.59, 11.32; k = 2, hnear 0.0125: 22.99, 30.56, 45.98. These are not converged: the increments
-grow at Re = 100, 200, and the wall is the polyline of AddCurve (segments 0.029 R, re-entrant
+grow at Re = 100, 200, and the wall was the polyline of AddCurve (segments 0.029 R, now L_s/1000; re-entrant
 kinks), which inflates the sampled maximum once hnear < 0.029. The exact-cosine structured mesh
 of tu_mesh.py gives 22.69, 30.19, 45.4 (k = 2 to 4, to 0.1 %), the reference. Tu is 3, 9 and
 17-22 % higher at D_s = 25, 50, 75 %, by a ratio that grows with Re (1.17, 1.19, 1.22) and with
@@ -101,9 +101,17 @@ def tube_mesh(Ds, Ls, h=0.25, hnear=0.05, zone=(-4.0, 25.0), order=2):
         geo.Append(["line", pts[i], pts[j]], leftdomain=left, rightdomain=0, bc=bc)
     geo.Append(["line", pts[1], pts[6]], leftdomain=1, rightdomain=2, bc="cut")
     geo.Append(["line", pts[2], pts[5]], leftdomain=2, rightdomain=3, bc="cut")
-    # wall of the middle subdomain, from z = b back to z = a (counterclockwise around domain 2)
-    geo.AddCurve(lambda t: (b + t * (a - b), r(b + t * (a - b))), leftdomain=2, rightdomain=0,
+    # wall of the middle subdomain, from z = b back to z = a (counterclockwise around domain 2).
+    # AddCurve is a polyline of 1000 segments: spanning only the stenosis keeps them short
+    # (L/1000); over the whole zone they were 0.038 long for Deshpande's M0, a geometric error
+    # of 0.05 % in the pressure drop that did not decrease with hnear. Straight walls elsewhere.
+    L = Ls if SHAPE["Ls"] == "full" else 2 * Ls
+    c, d = max(a, -L / 2), min(b, L / 2)
+    pc, pd = (geo.AppendPoint(c, 1), geo.AppendPoint(d, 1))
+    geo.Append(["line", pts[5], pd], leftdomain=2, rightdomain=0, bc="wall", maxh=hnear)
+    geo.AddCurve(lambda t: (d + t * (c - d), r(d + t * (c - d))), leftdomain=2, rightdomain=0,
                  bc="wall", maxh=hnear)
+    geo.Append(["line", pc, pts[6]], leftdomain=2, rightdomain=0, bc="wall", maxh=hnear)
     geo.SetDomainMaxH(2, hnear)
     mesh = Mesh(geo.GenerateMesh(maxh=h))
     mesh.Curve(order)
