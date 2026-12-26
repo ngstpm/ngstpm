@@ -24,8 +24,8 @@ from poisson import solve_linear_system
 from ngstpm import boundary_ds, interior_ds, restrict, transfer_paths, unfitted_domain
 
 
-def solve(mesh, order, f, g, phi, tau=1.0):
-    inner = unfitted_domain(mesh, phi)[0]
+def solve(mesh, order, f, g, phi, tau=1.0, inner=None):
+    inner = unfitted_domain(mesh, phi)[0] if inner is None else inner # D_h
     p = transfer_paths(mesh, phi, inner, order=order + 4)             # x -> p.target on Gamma
     X = (x, y, z)[:mesh.dim]
 

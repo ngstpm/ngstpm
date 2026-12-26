@@ -25,6 +25,9 @@ mesh_snapping(mesh, phi) moves a background mesh so that D_h fits Gamma (snap to
 closest, inset, smooth; module ngstpm.snapping, with check and h_kappa).
 plot(u, p, extend=True) draws a scalar field on D_h and, along the paths, on
 the band up to Gamma (matplotlib, 2D).
+universal_mesh(mesh, phi) fits a background mesh of acute triangles to Gamma by
+moving vertices (module ngstpm.universal), universal_domains(mesh, phi) for both
+sides at once; equilateral_mesh(p0, p1, maxh) is such a background mesh.
 """
 
 import ngsolve  # noqa: F401  (registers the NGSolve types used by _ngstpm)
@@ -40,10 +43,12 @@ from .snapping import mesh_snapping
 from .interface import Interface, pair
 from .paths import TransferPath, normal, transfer_paths
 from .plot import plot
+from .universal import equilateral_mesh, universal_domains, universal_mesh
 
 __all__ = ["BSplineCurve", "Interface", "ParametricCurve", "PointCloud", "TransferPath", "boundary_ds",
            "boundary_facets", "extended_elements", "interior_ds", "mesh_snapping", "normal", "pair", "plot", "restrict", "shifted_eval", "snapped_domains",
            "transfer_paths", "unfitted_domain"]
+__all__ += ["equilateral_mesh", "universal_domains", "universal_mesh"]
 
 
 def shifted_eval(f, back=None, forth=None):

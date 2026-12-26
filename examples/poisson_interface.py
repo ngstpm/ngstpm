@@ -54,16 +54,17 @@ from ngstpm import interior_ds, pair, restrict, snapped_domains, transfer_paths,
 
 
 def solve(mesh, order, phi, D1, D2, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, kind=None, bonus=None,
-          condense=True):
+          condense=True, outer="outer"):
     p1 = transfer_paths(mesh, phi, D1, kind=kind)                     # side 1: x -> p1.target on Gamma
     p2 = transfer_paths(mesh, phi, D2, kind=kind)                     # side 2
+    tau1, tau2 = tau if isinstance(tau, tuple) else (tau, tau)        # stabilisation of each side
     I = pair(p1, p2)                                                  # common subdivision of Gamma
     bonus = max(6, 2 * order) if bonus is None else bonus             # ell, kappa, data: not polynomial
     dI = [I.ds(side=i, bonus_intorder=bonus) for i in (1, 2)]         # Gamma_h^1, Gamma_h^2
 
     V1, V2 = (restrict(VectorL2(mesh, order=order), D) for D in (D1, D2))
     W1, W2 = (restrict(L2(mesh, order=order), D) for D in (D1, D2))
-    M1, M2 = (restrict(FacetFESpace(mesh, order=order, dirichlet="outer"), D) for D in (D1, D2))
+    M1, M2 = (restrict(FacetFESpace(mesh, order=order, dirichlet=outer), D) for D in (D1, D2))
     fes = V1 * W1 * M1 * V2 * W2 * M2
     (q1, u1, uhat1, q2, u2, uhat2), (r1, v1, mu1, r2, v2, mu2) = fes.TnT()
 
@@ -73,8 +74,8 @@ def solve(mesh, order, phi, D1, D2, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
     X = (x, y, z)[:mesh.dim]
 
     # HDG on each side: plain NGSolve
-    for q, u, uhat, r, v, mu, kappa, f, D in ((q1, u1, uhat1, r1, v1, mu1, kappa1, f1, D1),
-                                              (q2, u2, uhat2, r2, v2, mu2, kappa2, f2, D2)):
+    for q, u, uhat, r, v, mu, kappa, f, tau, D in ((q1, u1, uhat1, r1, v1, mu1, kappa1, f1, tau1, D1),
+                                                   (q2, u2, uhat2, r2, v2, mu2, kappa2, f2, tau2, D2)):
         dV = dx(definedonelements=D)
         dS = dx(element_boundary=True, definedonelements=D)
         qhat_n = q*n + tau*(u - uhat)
@@ -85,8 +86,8 @@ def solve(mesh, order, phi, D1, D2, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
 
     # Gamma_h^1, flux:  qhat_1 . nubar - qhat_2 . nubar = gN . nubar  at xbar
     xbar, nubar = p1.target, p1.target_normal                         # side 1's paths end here
-    qn1 = q1.Extrapolate(xbar)*nubar + tau*(u1 - uhat1)
-    qn2 = q2.Extrapolate(xbar)*nubar - tau*(u2.Extrapolate() - uhat2.Extrapolate())
+    qn1 = q1.Extrapolate(xbar)*nubar + tau1*(u1 - uhat1)
+    qn2 = q2.Extrapolate(xbar)*nubar - tau2*(u2.Extrapolate() - uhat2.Extrapolate())
     lhs += (qn1 - qn2) * mu1 * dI[0]
     rhs += gN(*xbar) * nubar * mu1 * dI[0]
 
@@ -99,7 +100,7 @@ def solve(mesh, order, phi, D1, D2, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
 
     gfu = GridFunction(fes)
     for uhat in (gfu.components[2], gfu.components[5]):
-        uhat.Set(g, definedon=mesh.Boundaries("outer"))
+        uhat.Set(g, definedon=mesh.Boundaries(outer))
     solve_linear_system(lhs, rhs, gfu)
     return gfu.components
 
