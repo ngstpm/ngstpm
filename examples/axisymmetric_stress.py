@@ -85,13 +85,15 @@ def rows(lhs, rhs, trial, test, mu, f, tau):
     return sigmahat_n
 
 
-def convection(lhs, trial, test, q, skip):
+def convection(lhs, trial, test, q, skip, D=None):
     """-(u x q, grad v) + <(q . n) uhat, v - keep mu>_dK, q = r beta (oseen_stress.convection
-    with the weight carried by q); keep = 0 on the faces where skip = 1 (do-nothing)."""
+    with the weight carried by q); keep = 0 on the faces where skip = 1 (do-nothing); on the
+    elements of D (default: all)."""
     n = specialcf.normal(2)
     u, uhat, v, muh = trial[3], trial[5], test[3], test[5]
-    lhs += -InnerProduct(OuterProduct(u, q), grad(v)) * dx(bonus_intorder=2)
-    lhs += (q * n) * uhat * (v - (1 - skip) * muh) * dx(element_boundary=True, bonus_intorder=2)
+    lhs += -InnerProduct(OuterProduct(u, q), grad(v)) * dx(bonus_intorder=2, definedonelements=D)
+    lhs += (q * n) * uhat * (v - (1 - skip) * muh) * dx(element_boundary=True, bonus_intorder=2,
+                                                       definedonelements=D)
 
 
 def oseen(mesh, order, mu, f, g, gN, q=None, S=None, dirichlet="inlet|wall", factor=None, path=None, gw=None, on="wall"):

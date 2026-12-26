@@ -81,3 +81,24 @@ def test_manufactured_rates(k):
         errs.append(sqrt(Integrate(((wh - w) ** 2 + (urh - ur) ** 2) * y, mesh, order=2 * k + 4)))
     rates = [log2(errs[i] / errs[i + 1]) for i in range(2)]
     assert rates[-1] > k + 1 - 0.3, (errs, rates)
+
+
+def test_wall_follows_cosine_over_long_zone():
+    """AddCurve is a polyline of 1000 segments; drawn over a refinement zone of length 38 (as in
+    examples/deshpande_stenosis.py) its sag at the throat of Deshpande's M0 was 2.6e-4, which moved
+    the pressure drop by 0.05 % at every hnear. The curve now spans only the stenosis. Observed
+    deviation of the quadratic wall from the cosine at hnear 0.1: 6.1e-4 before, 2.9e-5 after."""
+    import numpy as np
+    from ngsolve import BND
+    Ds, Ls = 0.75, 2.0
+    r = ax.wall(Ds, Ls)
+    mesh = ax.tube_mesh(Ds, Ls, h=0.5, hnear=0.1, zone=(-3.0, 35.0), order=2)
+    err = 0.0
+    for el in mesh.Elements(BND):
+        if el.mat != "wall":
+            continue
+        tr = mesh.GetTrafo(el)
+        for s in np.linspace(0, 1, 9):
+            mip = tr(s)
+            err = max(err, abs(y(mip) - r(x(mip))))
+    assert err < 1e-4
