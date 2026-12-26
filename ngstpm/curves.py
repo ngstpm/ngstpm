@@ -1,5 +1,5 @@
 """Gamma given explicitly instead of by a level set: a parametrized curve, a
-B-spline or a cloud of points. Each has
+B-spline, an outline with corners or a cloud of points. Each has
 
     closest(X) -> (P, N)
 
@@ -110,6 +110,87 @@ class ParametricCurve(_Geometry):
     def closest(self, X):
         t = self.closest_parameter(X)
         return self.point(t), self.normal(t)
+
+
+class CurvePiece(ParametricCurve):
+    """Smooth plane curve t -> gamma(t), t in [0, 1], open: one side of an Outline. The normal points to the
+    right of the direction of travel. gamma and its derivatives should also make sense a little beyond [0, 1].
+
+    closest(X) is the closest point of the piece, its ends included; the parameter is cut off at 0 and 1."""
+
+    def __init__(self, name, gamma, dgamma=None, d2gamma=None, nsample=400, newton_steps=30):
+        self.name, self.t0, self.T, self._orient = name, 0.0, 1.0, 1.0
+        self._gamma = gamma
+        self._dgamma = dgamma or (lambda t: tuple((a - b) / 2e-6 for a, b in zip(gamma(t + 1e-6), gamma(t - 1e-6))))
+        self._d2gamma = d2gamma or (lambda t: tuple(
+            (a - b) / 2e-5 for a, b in zip(self._dgamma(t + 1e-5), self._dgamma(t - 1e-5))))
+        self.newton_steps = newton_steps
+        self._ts = np.linspace(0.0, 1.0, nsample)
+        self._samples = self.point(self._ts)
+        self._query = _nearest(self._samples)
+        self.length = np.linalg.norm(np.diff(self._samples, axis=0), axis=1).sum()
+
+    def _eval(self, f, t):
+        return np.stack(np.broadcast_arrays(*f(t), t)[:2], axis=-1)
+
+    def closest_parameter(self, X):
+        return np.clip(super().closest_parameter(X), 0.0, 1.0)
+
+
+class Outline(_Geometry):
+    """Closed plane curve with corners: smooth pieces (CurvePiece), each beginning where the last one ends, run
+    through counterclockwise; Omega_1 is the region it encloses.
+
+    closest(X): the closest point and the normal of the piece it lies on. Near a corner the normal jumps, so
+    transfer_paths takes for a face of Gamma_h the piece that both its ends lie on (closest_of_faces)."""
+
+    dim = 2
+
+    def __init__(self, pieces):
+        self.pieces = list(pieces)
+        starts, ends = (np.array([p.point(np.array([t]))[0] for p in self.pieces]) for t in (0.0, 1.0))
+        size = np.ptp(np.vstack([p._samples for p in self.pieces]), axis=0).max()
+        if not np.allclose(ends, np.roll(starts, -1, axis=0), rtol=0, atol=1e-9 * size):
+            raise ValueError("Outline: every piece has to begin where the one before ends")
+        if _signed_area(np.vstack([p._samples[:-1] for p in self.pieces])) <= 0:
+            raise ValueError("Outline: the pieces have to run counterclockwise")
+        self.corners = starts                               # corners[i]: the start of pieces[i]
+
+    def closest(self, X):
+        X = np.asarray(X, dtype=float)
+        P, N = (np.array(a) for a in zip(*(p.closest(X) for p in self.pieces)))
+        i = ((P - X)**2).sum(axis=2).argmin(axis=0), np.arange(len(X))
+        return P[i], self._sign * N[i]
+
+    def closest_of_faces(self, ends, X):
+        """closest for the points X (m, n, 2) of the faces with the given ends (m, 2, 2), each on the piece on which
+        both ends of the face lie. P and N, (m, n, 2) each."""
+        off = [np.linalg.norm(p.closest(ends.reshape(-1, 2))[0] - ends.reshape(-1, 2), axis=1).reshape(-1, 2).max(axis=1)
+               for p in self.pieces]
+        piece = np.argmin(off, axis=0)
+        P, N = np.empty(X.shape), np.empty(X.shape)
+        for j in np.unique(piece):
+            on = piece == j
+            P[on], N[on] = (q.reshape(-1, X.shape[1], 2) for q in self.pieces[j].closest(X[on].reshape(-1, 2)))
+        return P, self._sign * N
+
+    def contains(self, X, chunk=500):
+        """True for the points X (n, 2) inside (of the polygon of the samples)."""
+        A = np.vstack([p._samples[:-1] for p in self.pieces])
+        D = np.roll(A, -1, axis=0) - A
+        out = []
+        for s in range(0, len(X), chunk):
+            r = X[s:s + chunk, None] - A
+            up = (r[..., 1] >= 0) != (r[..., 1] >= D[:, 1])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                right = r[..., 0] < r[..., 1] / D[:, 1] * D[:, 0]
+            out.append((up & right).sum(axis=1) % 2 == 1)
+        return np.concatenate(out)
+
+    def signed_distance(self, X):
+        X = np.asarray(X, dtype=float)
+        d = np.linalg.norm(X - self.closest(X)[0], axis=1)
+        return self._sign * np.where(self.contains(X), -d, d)
 
 
 def _cardinal(p, s, deriv=0):

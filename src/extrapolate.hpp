@@ -60,6 +60,15 @@ namespace ngstpm
     using ngfem::CoefficientFunction::Evaluate;
     double Evaluate (const ngfem::BaseMappedIntegrationPoint & mip) const override;
     void Evaluate (const ngfem::BaseMappedIntegrationPoint & mip, ngbla::FlatVector<> result) const override;
+    // all components may be nonzero; also in compiled expressions (.Compile())
+    using ngfem::CoefficientFunction::NonZeroPattern;
+    void NonZeroPattern (const ngfem::ProxyUserData & ud,
+                         ngbla::FlatVector<ngcore::AutoDiffDiff<1,ngfem::NonZero>> values) const override
+    { values = ngcore::AutoDiffDiff<1,ngfem::NonZero> (true); }
+    void NonZeroPattern (const ngfem::ProxyUserData & ud,
+                         ngcore::FlatArray<ngbla::FlatVector<ngcore::AutoDiffDiff<1,ngfem::NonZero>>> input,
+                         ngbla::FlatVector<ngcore::AutoDiffDiff<1,ngfem::NonZero>> values) const override
+    { NonZeroPattern (ud, values); }
   };
 
   // reference coordinates of the point p in the element of mip (outside it too), by Newton

@@ -27,14 +27,14 @@ from ngsolve import (CF, FACET, TRIG, VOL, BilinearForm, BitArray, FacetFESpace,
                      IntegrationRule, LinearForm, NodeId, dx, x, y)
 from ngsolve.comp import IntegrationRuleSpace
 
-from .geometry import boundary_ds, boundary_facets
+from .geometry import boundary_ds, boundary_facets, facet_set
 
 CHUNK = 256             # new triangles handled at once
 SAME = 1e-13            # vertices equal up to SAME * (size of the mesh) are the same
 
 
 def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, data=None, trace=None,
-          shift=None):
+          shift=None, facets=None):
     """Set the GridFunction new, on the elements D_new of its mesh, to the L2 projection of old
     (a GridFunction on the elements D_old of another mesh), continued outside D_old as said above.
 
@@ -54,6 +54,8 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
     shift: a vector GridFunction d on the new mesh, polynomial on each element. The triangles with the
     vertices x - d(x) are cut along the old mesh; exact if d is linear on each element (else a point
     near an old edge may take the polynomial of the neighbour, and the quadrature is not exact).
+    facets: the Gamma_h of D_old, if it is not the faces between D_old and the rest of its mesh but part of the
+    boundary of the mesh (a facet BitArray or a boundary Region, as for transfer_paths).
     Returns the fraction of the area of D_new that D_old did not cover, element by element (ne,).
     """
     if outside not in ("zero", "polynomial", "transfer"):
@@ -86,10 +88,10 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
         k = max(k, trace.space.globalorder)
         rule = IntegrationRule(TRIG, k + kn)
         xi, w = np.array([p[:2] for p in rule.points]), 2 * np.array(rule.weights)
-        extension = _FaceTransfer(gradient, trace, O, D_old, k)
+        extension = _FaceTransfer(gradient, trace, O, D_old, k, facets)
         source = extension.nearest(centroids)
     elif gamma is None:
-        faces = _Faces(O, D_old)
+        faces = _Faces(O, D_old, facets)
         source = faces.owner[faces.nearest(centroids)]
     else:
         source = O.next_to(_closest(old.space.mesh, gamma), centroids)
@@ -136,30 +138,30 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
     return uncovered
 
 
-def values(gf, D, X):
+def values(gf, D, X, facets=None):
     """The GridFunction gf (an L2 field on the elements D of its mesh) at the points X (n, 2): (n, dim).
-    Points outside D_h take the polynomial of the element of the nearest face of Gamma_h."""
+    Points outside D_h take the polynomial of the element of the nearest face of Gamma_h (facets: as for carry)."""
     O = _Triangles(gf.space.mesh, D)
-    return _at(gf, O, _locate(O, D, X), X)
+    return _at(gf, O, _locate(O, D, X, facets), X)
 
 
-def on_gamma(X, D, trace, gradient):
+def on_gamma(X, D, trace, gradient, facets=None):
     """The solution at the points X (n, 2) of Gamma: trace (uhat, FacetFESpace) at the projection of X on the
-    nearest face of Gamma_h plus the path integral of gradient. (n, dim)."""
+    nearest face of Gamma_h plus the path integral of gradient. (n, dim). facets: as for carry."""
     O = _Triangles(trace.space.mesh, D)
     k = max(trace.space.globalorder, gradient.space.globalorder + 1)
-    transfer = _FaceTransfer(gradient, trace, O, D, k)
+    transfer = _FaceTransfer(gradient, trace, O, D, k, facets)
     return transfer(transfer.nearest(X), X)
 
 
-def _locate(O, D, X):
+def _locate(O, D, X, facets=None):
     """The element of D that contains X, else the one of the nearest face of Gamma_h: (n,)."""
     nr = np.array(O.mesh(X[:, 0].copy(), X[:, 1].copy())["nr"]).astype(int).reshape(-1)
     active = np.zeros(len(O.V), dtype=bool)
     active[O.active] = True
     out = (nr < 0) | ~active[np.maximum(nr, 0)]
     if out.any():
-        faces = _Faces(O, D)
+        faces = _Faces(O, D, facets)
         nr[out] = faces.owner[faces.nearest(X[out])]
     return nr
 
@@ -231,9 +233,10 @@ class _Transfer:
 class _Faces:
     """The faces of the Gamma_h of D: owner (element of D), a, d (from the one end to the other), numbers."""
 
-    def __init__(self, triangles, D):
+    def __init__(self, triangles, D, facets=None):
         mesh = triangles.mesh
-        faces = np.flatnonzero(np.array(list(boundary_facets(mesh, D)[0]), dtype=bool))
+        facets = boundary_facets(mesh, D)[0] if facets is None else facet_set(mesh, facets)
+        faces = np.flatnonzero(np.array(list(facets), dtype=bool))
         if not len(faces):
             raise ValueError("carry: D_old has no face Gamma_h")
         active = np.zeros(len(triangles.V), dtype=bool)
@@ -258,8 +261,8 @@ class _Faces:
 class _FaceTransfer(_Faces):
     """trace=uhat: uhat(y) + int_y^x (E q) . dl, y the projection of x on the line of a face of Gamma_h."""
 
-    def __init__(self, gradient, trace, triangles, D, k):
-        super().__init__(triangles, D)
+    def __init__(self, gradient, trace, triangles, D, k, facets=None):
+        super().__init__(triangles, D, facets)
         self.q, self.O, mesh, faces = gradient, triangles, triangles.mesh, self.numbers
         # Legendre coefficients of uhat on the faces, s = (x - a) . d / |d|^2 in (0, 1)
         P0 = FacetFESpace(mesh, order=0)
@@ -271,7 +274,7 @@ class _FaceTransfer(_Faces):
             g[i].vec.FV().NumPy()[dofs] = scale[:, i]
         t = 2 * (g[0] * x + g[1] * y + g[2]) - 1
         v, m = P0.TestFunction(), trace.space.globalorder
-        dS = boundary_ds(mesh, D, bonus_intorder=2 * m)
+        dS = boundary_ds(mesh, D, facets, bonus_intorder=2 * m)
         legendre = [CF(1), t]
         for j in range(1, m):
             legendre.append(((2 * j + 1) * t * legendre[j] - j * legendre[j - 1]) / (j + 1))

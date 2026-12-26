@@ -14,8 +14,8 @@ Gamma is O(h^2). Rangarajan and Lew curve the triangles at Gamma for high order;
 straight and the transfer paths do that work.
 
 Where Omega is not convex D_h reaches a little beyond Gamma: f has to be continued smoothly
-there (extended by zero it limits the order for k >= 2). Gamma must be smooth (no corners) and
-resolved by the mesh (h below the reach of Gamma). 2D triangle meshes only.
+there (extended by zero it limits the order for k >= 2). Gamma must be smooth (with corners:
+ngstpm.corners) and resolved by the mesh (h below the reach of Gamma). 2D triangle meshes only.
 """
 
 import warnings
@@ -25,6 +25,7 @@ from netgen.meshing import Element1D, Element2D, FaceDescriptor, MeshPoint, Pnt
 from netgen.meshing import Mesh as NetgenMesh
 from ngsolve import BitArray, Mesh
 
+from .curves import Outline
 from .geometry import _vertex_values
 from .paths import _Ray
 
@@ -118,6 +119,8 @@ class _Background:
     def __init__(self, mesh, phi, side):
         if mesh.dim != 2:
             raise NotImplementedError("universal meshes: 2D only")
+        if isinstance(phi, Outline):
+            raise ValueError("universal meshes: Gamma has corners, use outline_mesh")
         E, X = mesh.ngmesh.Elements2D().NumPy(), mesh.ngmesh.Coordinates()
         if len(X) != mesh.nv or not (E["np"] == 3).all():
             raise ValueError("universal meshes: the background mesh must consist of straight triangles")

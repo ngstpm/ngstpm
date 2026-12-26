@@ -236,13 +236,16 @@ public:
               FlatMatrix<double,ColMajor> bp(dp, efel.GetNDof(), lh);
               bp = 0.0;
               p->Evaluator()->CalcMatrix (efel, mip, bp, lh);
-              FlatMatrix<double> c(rows.Size(), efel.GetNDof(), lh);
-              c = w * Trans(bt) * (dmat * bp);
-              for (size_t j = 0; j < efel.GetNDof(); j++)
+              // only the dofs of the two components: the compound element has many more
+              IntRange ut = t->Evaluator()->UsedDofs (fel), up = p->Evaluator()->UsedDofs (efel);
+              FlatMatrix<double> c(ut.Size(), up.Size(), lh);
+              c = w * Trans(bt.Cols(ut)) * (dmat * bp.Cols(up));
+              for (size_t j : up)
                 {
-                  if (own) M.Col(posK[j]) += c.Col(j);
-                  else if (!pspace) M.Col(posKp[j]) += c.Col(j);
-                  else P.Col(j) += c.Col(j);
+                  auto cj = c.Col(j - up.First());
+                  if (own) M.Col(posK[j]).Range(ut) += cj;
+                  else if (!pspace) M.Col(posKp[j]).Range(ut) += cj;
+                  else P.Col(j).Range(ut) += cj;
                 }
             }
         }

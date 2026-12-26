@@ -62,7 +62,8 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
     """The TransferPath of the element set D (one side) to Gamma.
 
     geo: a level set phi (callable of the coordinate CFs, Gamma = {phi = 0}),
-    or an explicit geometry (ParametricCurve, BSplineCurve, PointCloud).
+    or an explicit geometry (ParametricCurve, BSplineCurve, PointCloud, Outline; with an
+    Outline an element may have faces of Gamma_h on one of its pieces only).
     kind: how sigma is chosen; geo.kinds (LEVEL_SET_KINDS for a level set)
     lists the supported ones, the first is the default:
       "quasi-normal"  sigma = grad phi / |grad phi| at x, ell by Newton on
@@ -424,20 +425,29 @@ def _closest_point_paths(mesh, geo, inner, order, facets=None, spread=0.0):
         lam = np.array([(i, j, n - i - j) for i in range(n + 1) for j in range(n + 1 - i)]) / n
     mono = [e for e in itertools.product(range(order + 1), repeat=d) if sum(e) <= order]
     coef = np.zeros((d + 1, len(mono), mesh.ne))
+    at_gamma = []                                   # the elements with faces on Gamma_h, and the ends of these faces
     for el in els:
-        nodes = []
+        ends = []
         for f in el.facets:
             other = [e.nr for e in mesh[f].elements if e.nr != el.nr]
             if (facets[f.nr] if facets is not None else
                     other and not inner[other[0]]):
-                nodes.append(lam @ verts[[v.nr for v in mesh[f].vertices]])
-        if nodes:
-            Xn = np.vstack(nodes)
-            P, N = geo.closest(Xn)
-            xi = (Xn - cen[el.nr]) / hK[el.nr]
-            A = np.column_stack([np.prod(xi ** e, axis=1) for e in mono])
-            rhs = np.column_stack((np.sum((P - Xn) * N, axis=1), N))
-            coef[:, :, el.nr] = np.linalg.lstsq(A, rhs, rcond=None)[0].T
+                ends.append(verts[[v.nr for v in mesh[f].vertices]])
+        if ends:
+            at_gamma.append((el.nr, np.array(ends)))
+    if hasattr(geo, "closest_of_faces") and at_gamma:   # Gamma with corners: each face has its own smooth piece
+        ends = np.concatenate([e for _, e in at_gamma])
+        cut = np.cumsum([len(e) for _, e in at_gamma])[:-1]
+        data = zip(*(np.split(q, cut) for q in geo.closest_of_faces(ends, lam @ ends)))
+        data = [[q.reshape(-1, d) for q in PN] for PN in data]
+    else:
+        data = (geo.closest(np.vstack(lam @ e)) for _, e in at_gamma)
+    for (nr, ends), (P, N) in zip(at_gamma, data):
+        Xn = np.vstack(lam @ ends)
+        xi = (Xn - cen[nr]) / hK[nr]
+        A = np.column_stack([np.prod(xi ** e, axis=1) for e in mono])
+        rhs = np.column_stack((np.sum((P - Xn) * N, axis=1), N))
+        coef[:, :, nr] = np.linalg.lstsq(A, rhs, rcond=None)[0].T
     V0 = L2(mesh, order=0)
     gfs = [GridFunction(V0) for _ in range(d + 1)]
     for gf, vals in zip(gfs, list(cen.T) + [hK]):

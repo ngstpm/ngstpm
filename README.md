@@ -197,7 +197,20 @@ convection, and has order `k + 1` with BDF(`k + 1`) and steps proportional to `h
 paths, or a motion that follows `Gamma`. `on_gamma` gives the values of a solution on `Gamma`, `values`
 a field at any points. `examples/fsi_moving.py` builds the moving-domain FSI scheme from these: a
 hyperelastic solid (any law `sigma(F)`) and Navier-Stokes in Eulerian coordinates, one universal mesh per
-side, BDF2, one linear system per step. Smooth interfaces only; order 2 in time computed, no proof.
+side, BDF2, one linear system per step. Order 2 in time for smooth interfaces (computed, no proof).
+
+`Gamma` with corners: describe it by smooth pieces, counterclockwise, and let `outline_mesh` fit the mesh of one side.
+A vertex sits on every corner, every boundary face belongs to one piece and carries its name, and no triangle has
+faces on two pieces.
+
+```python
+g = Outline([CurvePiece("bottom", lambda t: (t, 0*t)), CurvePiece("arc", ...), ...])
+inside = outline_mesh(background, g, side=1)        # the whole mesh is D_h; side=2 for the outside
+paths = transfer_paths(inside, g, whole_mesh(inside), facets=inside.Boundaries("bottom|arc"))
+```
+
+These are rules that worked, without theory. `examples/turek_hron_fsi.py` runs the Turek-Hron benchmark (CFD1-3,
+CSM3, FSI1-3) with it; its docstring lists what is known not to match the published values.
 
 ### Interface problems
 

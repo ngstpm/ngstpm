@@ -31,24 +31,39 @@ Starting from the state at t = 0 alone, the BDF1 step leaves an error of size dt
 (F has no equation that restores it), and lambda multiplies it in the pressure: give the history if it is known.
 
 What was found with the numpy code this follows (and is kept here): the old fields have to be integrated exactly
-over the intersections of the meshes and projected on polynomials before they enter the law. Not covered:
-corners of Gamma, contact, 3D. No proof.
+over the intersections of the meshes and projected on polynomials before they enter the law. Gamma may have
+corners, parts of it may be held (v = 0), and one side may be missing: turek_hron_fsi.py. Not covered: contact,
+3D. No proof.
 """
 
+from copy import copy
 from math import log2, pi
+from typing import NamedTuple
 
 import numpy as np
 from ngsolve import *
-from ngsolve.comp import IntegrationRuleSpace
+from ngsolve.comp import IntegrationRuleSpace, Region
 
 from component_bc import INF
 from elasticity import compliance, free_dofs, hdg_rows, skew, spaces, stress
-from ngstpm import (ParametricCurve, boundary_facets, carry, equilateral_mesh, interior_ds, on_gamma, pair, restrict, transfer_paths,
-                    universal_mesh, values)
+from ngstpm import (ParametricCurve, SideEval, boundary_ds, boundary_facets, carry, equilateral_mesh, interior_ds, on_gamma,
+                    pair, restrict, transfer_paths, universal_mesh, values)
+from ngstpm.geometry import facet_set
 
-S0 = 8                                              # the first fluid component
+S0 = 8                                              # the number of components of the solid
 BDF = {1: (1.0, (1.0,)), 2: (1.5, (2.0, -0.5))}
 EXTRAPOLATE = {1: (1.0,), 2: (2.0, -1.0)}
+
+
+class Side(NamedTuple):
+    """The mesh of one side: its elements D, its Gamma (a geometry for transfer_paths), the facets of all of
+    Gamma_h, those where the two sides meet, and those with v = 0 (None: no such part)."""
+    mesh: object
+    D: object
+    gamma: object
+    facets: object
+    coupled: object
+    held: object = None
 
 
 def neo_hooke(mu, lam):
@@ -83,6 +98,29 @@ class Fourier(ParametricCurve):
         m = np.arange(len(self.c)) - len(self.c) // 2
         return pi * abs((m * abs(self.c)**2).sum())
 
+    # What MovingFSI needs of a curve: the coefficients c, a vector space in which the curves are added, and
+
+    def like(self, c):
+        """The curve with the coefficients c."""
+        return Fourier(c)
+
+    def coefficients(self, f):
+        """The coefficients of the vector field f(X), given at the points of this curve, over the same labels."""
+        n = 4 * len(self.c) + 4
+        return Fourier.fit(f(self.point(2 * pi * np.arange(n) / n)), len(self.c) // 2)
+
+    def side(self, background, side, order):
+        """The Side 1 (solid) or 2 (fluid), its mesh fitted to this curve."""
+        mesh, D = universal_mesh(background, self, side, split_degree=order)
+        facets = boundary_facets(mesh, D)[0]
+        return Side(mesh, D, self, facets, facets)
+
+    def follow(self, X, old):
+        """For the points X: the distance to this curve, and the displacement of its closest point since old."""
+        s = self.closest_parameter(X)
+        Y = self.point(s)
+        return np.linalg.norm(X - Y, axis=1), Y - old.point(s)
+
 
 class MovingFSI:
     """The state is a list of the last two time levels, newest first; step() makes one step.
@@ -90,182 +128,225 @@ class MovingFSI:
     gamma: Fourier curve at t = 0 (its labels are material); law: sigma(F), mu: the size of its stiffness (for
     tau_S and the skew stress); initial: a function of t (t = 0 and, with history=True, t = -dt) returning
     (v, F, u, curve) with CFs v, F on both sides of Gamma, u and a Fourier curve; f_S, f_F, g_D(X, Y), g_N(X, Y),
-    g: CFs, which may contain the Parameter t."""
+    g: CFs, which may contain the Parameter t.
 
-    def __init__(self, gamma, law, mu, *, dt, maxh, box, initial, orders=(3, 2), rho_S=1.0, rho_F=1.0, mu_F=1.0, tau_S=None,
-                 tau_F=None, f_S=None, f_F=None, g_D=None, g_N=None, g=None, t=None, history=False, modes=None, reach=0.3,
-                 backgrounds=None):
+    gravity: a force per mass on the solid. walls: the outer boundary with u = g (names); on the rest of it
+    sigma_F n = g_out. tau_S: a number, or a function of alpha = a_0/dt. backgrounds: the two background meshes
+    instead of maxh and box; None in place of one of them leaves out that side (the solid with free Gamma, the
+    fluid with u = 0 on a Gamma at rest). feet=3: the particle paths from three old velocities, an order higher
+    (F and the curve drift apart more slowly; experimental)."""
+
+    def __init__(self, gamma, law, mu, *, dt, maxh=None, box=None, initial, orders=(3, 2), rho_S=1.0, rho_F=1.0, mu_F=1.0,
+                 tau_S=None, tau_F=None, f_S=None, f_F=None, g_D=None, g_N=None, g=None, g_out=None, walls=".*", gravity=None,
+                 t=None, history=False, reach=0.3, backgrounds=None, feet=2):
         zero = CF((0, 0))
-        self.law, self.mu, self.dt, self.orders, self.box = law, mu, dt, orders, box
+        self.law, self.mu, self.dt, self.orders = law, mu, dt, orders
         self.rho_S, self.rho_F, self.mu_F, self.reach = rho_S, rho_F, mu_F, reach
         self.tau_S, self.tau_F = tau_S, mu_F if tau_F is None else tau_F
-        self.f_S, self.f_F, self.g = (zero if f is None else f for f in (f_S, f_F, g))
+        self.f_S, self.f_F, self.g, self.g_out, self.gravity = (zero if f is None else f for f in (f_S, f_F, g, g_out, gravity))
+        self.walls, self.feet = walls, feet
         self.g_D, self.g_N, self.t = g_D, g_N, Parameter(0.0) if t is None else t
-        self.M = len(gamma.c) // 2 if modes is None else modes
-        self.s = 2 * pi * np.arange(8 * self.M + 8) / (8 * self.M + 8)
         h = maxh if isinstance(maxh, tuple) else (maxh, maxh)
         self.backgrounds = backgrounds or [equilateral_mesh(*box, h[0]), equilateral_mesh(*box, h[1])]
         self.time, self.steps, self.levels = 0.0, 0, []
         for j in range(2 if history else 1):
             self.t.Set(-j * dt)
             v, F, u, curve = initial(-j * dt)
-            (m1, D1), (m2, D2) = self.fit(curve)
-            k1, k2 = orders
-            gv = CF((v[0].Diff(x), v[0].Diff(y), v[1].Diff(x), v[1].Diff(y)), dims=(2, 2))
-            V = Fourier.fit(np.array([v(m1(*p)) for p in curve.point(self.s)]), self.M)
-            self.levels.append(dict(curve=curve, V=V, solid=(m1, D1), fluid=(m2, D2), v=_project(m1, k1, v),
-                                    F=_project(m1, k1, F), P=_project(m1, k1, gv * F), u=_project(m2, k2, u)))
+            S = dict(curve=curve, V=0 * curve.c)
+            S["solid"], S["fluid"] = solid, fluid = self.fit(curve)
+            if solid:
+                gv = CF((v[0].Diff(x), v[0].Diff(y), v[1].Diff(x), v[1].Diff(y)), dims=(2, 2))
+                P = _project(solid.mesh, orders[0], gv * F)
+                at = lambda X: np.asarray(v(self.backgrounds[0](X[:, 0].copy(), X[:, 1].copy()))).reshape(-1, 2)
+                S.update(V=curve.coefficients(at), v=_project(solid.mesh, orders[0], v), F=_project(solid.mesh, orders[0], F), P=P)
+            if fluid:
+                S["u"] = _project(fluid.mesh, orders[1], u)
+            self.levels.append(S)
         self.t.Set(0.0)
 
     def fit(self, curve):
-        return [universal_mesh(b, curve, side, split_degree=k) for b, side, k in zip(self.backgrounds, (1, 2), self.orders)]
+        return [None if b is None else curve.side(b, i, k) for b, i, k in zip(self.backgrounds, (1, 2), self.orders)]
 
     def step(self):
-        L = self.levels
-        p = len(L)
+        p = min(len(self.levels), 2)
+        L = self.levels[:p]
         a0, a = BDF[p]
         c, e, al = [q / a0 for q in a], EXTRAPOLATE[p], a0 / self.dt
         self.time += self.dt
         self.steps += 1
         self.t.Set(self.time)
+        gamma = L[0]["curve"]
         zh = sum(q * S["curve"].c for q, S in zip(c, L))
-        curve = Fourier(zh + sum(q * S["V"] for q, S in zip(e, L)) / al)
-        (m1, D1), (m2, D2) = self.fit(curve)
+        curve = gamma.like(zh + sum(q * S["V"] for q, S in zip(e, L)) / al)
+        solid, fluid = self.fit(curve) if self.backgrounds[0] else (None, L[0]["fluid"])
         k1, k2 = self.orders
 
-        # the old solid along the particles
-        old = lambda name, order, dim, weights, shifts, D, side: _sum(weights, [
-            _carried(S[name], S[side][1], D, order, dim, d) for S, d in zip(L, shifts)])
-        paths = self._paths(m1, D1)
-        hv = old("v", k1, 2, c, paths, (m1, D1), "solid")
-        Fh = old("F", k1, 4, c, paths, (m1, D1), "solid")
-        Fs = old("P", k1, 4, e, paths, (m1, D1), "solid")
-        Fs.vec.data *= 1 / al                          # Fs.vec.data = Fh.vec + 1/al * Fs.vec would alias
-        Fs.vec.data += Fh.vec
-        # the old fluid along the grid motion
-        motion = [self._motion(m2, D2, curve, S["curve"]) for S in L]
-        w = _sum([al * q for q in c], motion)
-        hu = old("u", k2, 2, c, motion, (m2, D2), "fluid")
-        us = old("u", k2, 2, e, motion, (m2, D2), "fluid")
+        old = lambda name, side, order, weights, shifts: _sum(weights, [
+            _carried(S[name], S["solid" if side is solid else "fluid"], side, order, d) for S, d in zip(L, shifts)])
+        history = {}
+        if solid:                                              # the old solid along the particles
+            paths = self._paths(solid)
+            hv, Fh, Fs = old("v", solid, k1, c, paths), old("F", solid, k1, c, paths), old("P", solid, k1, e, paths)
+            Fs.vec.data *= 1 / al                              # Fs.vec.data = Fh.vec + 1/al * Fs.vec would alias
+            Fs.vec.data += Fh.vec
+            history.update(hv=hv, Fh=Fh, Fs=Fs)
+        if fluid:                                              # the old fluid along the grid motion
+            motion = [self._motion(fluid.mesh, curve, S["curve"]) for S in L]
+            history.update(hu=old("u", fluid, k2, c, motion), us=old("u", fluid, k2, e, motion),
+                           w=_sum([al * q for q in c], motion))
 
-        sol = self._solve(curve, (m1, D1), (m2, D2), al, hv, Fh, Fs, hu, us, w)
-        Lh, v, vhat, u = sol["L"], sol["v"], sol["vhat"], sol["u"]
-        V = Fourier.fit(on_gamma(curve.point(self.s), D1, vhat, Lh), self.M)
-        F = Inv(Id(2) - _matrix(Lh) / al) * _matrix(Fh)
-        new = dict(curve=Fourier(zh + V / al), V=V, solid=(m1, D1), fluid=(m2, D2), v=v, u=u,
-                   F=_project(m1, k1, F, D1), P=_project(m1, k1, _matrix(Lh) * F, D1), solution=sol)
+        sol = self._solve(solid, fluid, al, **history)
+        new = dict(curve=curve, V=0 * curve.c, solid=solid, fluid=fluid, solution=sol)
+        if solid:
+            L_h = sol["L"]
+            V = curve.coefficients(lambda X: on_gamma(X, solid.D, sol["vhat"], L_h, solid.facets))
+            F = Inv(Id(2) - _matrix(L_h) / al) * _matrix(Fh)
+            new.update(curve=gamma.like(zh + V / al), V=V, v=sol["v"], F=_project(solid.mesh, k1, F, solid.D),
+                       P=_project(solid.mesh, k1, _matrix(L_h) * F, solid.D))
+        if fluid:
+            new["u"] = sol["u"]
         for S in L:
             S.pop("solution", None)
-        self.levels = [new] + L[:1]
+        self.levels = [new] + self.levels[:max(self.feet, 2) - 1]
         return new
 
-    def _paths(self, mesh, D):
+    def _paths(self, side):
         """d_j on the new solid mesh: x - d_j(x) is where the particle that is at x now was at t_{n-j}. From the
-        velocities of the old levels (Adams-Bashforth for the last step, trapezoidal rule for the one before)."""
-        L, dt = self.levels, self.dt
-        vel = [lambda X, S=S: values(S["v"], S["solid"][1], X) for S in L]
+        velocities of the old levels alone: integrals of the polynomial in time through them."""
+        L, dt = self.levels[:self.feet], self.dt
+        vel = [lambda X, S=S: values(S["v"], S["solid"].D, X, S["solid"].facets) for S in L]
+        # y_{j} = y_{j-1} - dt sum_i rows[j][i] v_i(y_i)
+        rows = {1: ((1,),), 2: ((3 / 2, -1 / 2), (1 / 2, 1 / 2)),
+                3: ((23 / 12, -16 / 12, 5 / 12), (5 / 12, 8 / 12, -1 / 12), (-1 / 12, 8 / 12, 5 / 12))}[len(L)]
 
         def feet(X):
-            Y = [X - (j + 1) * dt * vel[0](X) for j in range(len(L))]
+            v0 = vel[0](X - dt * vel[0](X)) if len(L) > 1 else vel[0](X)
+            Y = [X - (j + 1) * dt * v0 for j in range(len(L))]
             for _ in range(5):
-                v = [f(y) for f, y in zip(vel, Y)]
-                Y = [X - dt * v[0]] if len(L) == 1 else [X - dt * (1.5 * v[0] - 0.5 * v[1])]
-                if len(L) == 2:
-                    Y.append(Y[0] - 0.5 * dt * (v[0] + v[1]))
-            return [X - y for y in Y]
-        return _interpolate(mesh, D, self.orders[0] + 1, feet, len(L))
+                v, last = [f(y) for f, y in zip(vel, Y)], X
+                for j, row in enumerate(rows):
+                    Y[j] = last = last - dt * sum(q * vi for q, vi in zip(row, v))
+            return [X - y for y in Y[:2]]
+        return _interpolate(side.mesh, side.D, self.orders[0] + 1, feet, min(len(L), 2))
 
-    def _motion(self, mesh, D, new, old):
+    def _motion(self, mesh, new, old):
         """The displacement from the old Gamma to the new one, faded out at the distance reach: P_1, continuous."""
         d = GridFunction(H1(mesh, order=1)**2)
+        if new is old:
+            return d
         X = np.array([v.point for v in mesh.vertices])
-        s = new.closest_parameter(X)
-        Y = new.point(s)
-        r = np.linalg.norm(X - Y, axis=1) / self.reach
-        lo, hi = np.array(self.box)
+        distance, move = new.follow(X, old)
+        r = distance / self.reach
+        lo, hi = X.min(axis=0), X.max(axis=0)
         fade = np.where(r < 1, 1 - r**3 * (10 - 15 * r + 6 * r**2), 0) * ((X > lo + 1e-10) & (X < hi - 1e-10)).all(axis=1)
         for i in range(2):
-            d.components[i].vec.FV().NumPy()[:len(X)] = fade * (Y - old.point(s))[:, i]
+            d.components[i].vec.FV().NumPy()[:len(X)] = fade * move[:, i]
         return d
 
-    def _solve(self, curve, side1, side2, al, hv, Fh, Fs, hu, us, w):
-        (m1, D1), (m2, D2) = side1, side2
+    def _solve(self, solid, fluid, al, hv=None, Fh=None, Fs=None, hu=None, us=None, w=None):
         k1, k2 = self.orders
-        p1, p2 = (transfer_paths(m, curve, D, order=k + 4) for m, D, k in ((m1, D1, k1), (m2, D2, k2)))
-        I = pair(p1, p2)
-        dI = [I.ds(side=i, bonus_intorder=4) for i in (1, 2)]
-        sp1, top1 = spaces(m1, k1, "none", D1)
-        sp2, top2 = spaces(m2, k2, ".*", D2, split=True)
-        # T_i = sigma_i on the elements at Gamma_h^i as a plain P_{k+1}: an exact copy, much cheaper to evaluate
-        # on the paths than the stress with its bubbles
-        C1, C2 = _at_gamma(m1, D1), _at_gamma(m2, D2)
+        # T = sigma on the elements at Gamma_h as a plain P_{k+1}: an exact copy, much cheaper to evaluate on the
+        # paths than the stress with its bubbles
         P = lambda m, k, on: restrict(MatrixValued(L2(m, order=k + 1), dim=2), on)
-        fes1, fes2 = sp1 * P(m1, k1, D1) * P(m1, k1, C1), sp2 * P(m2, k2, C2)         # 8 and 9 components
-        fes = I.Space(fes1, fes2)
+        if solid:
+            p1, C1 = _paths_to_gamma(solid, k1), _at_gamma(solid)
+            sp1, top1 = spaces(solid.mesh, k1, "none", solid.D)
+            fes = fes1 = sp1 * P(solid.mesh, k1, solid.D) * P(solid.mesh, k1, C1)          # 8 components
+        if fluid:
+            p2, C2 = _paths_to_gamma(fluid, k2), _at_gamma(fluid)
+            sp2, top2 = spaces(fluid.mesh, k2, self.walls, fluid.D, split=True)
+            fes = fes2 = sp2 * P(fluid.mesh, k2, C2)                                       # 9
+        if solid and fluid:
+            I = pair(*(_restricted(p, side.coupled) for p, side in ((p1, solid), (p2, fluid))))
+            dI = [I.ds(side=i, bonus_intorder=4) for i in (1, 2)]
+            fes = I.Space(fes1, fes2)
+            lhs, rhs, gfu = I.BilinearForm(fes, condense=True), I.LinearForm(fes), I.GridFunction(fes)
+        else:
+            lhs, rhs, gfu = BilinearForm(fes, condense=True), LinearForm(fes), GridFunction(fes)
         trial, test = fes.TnT()
-        lhs, rhs = I.BilinearForm(fes, condense=True), I.LinearForm(fes)
+        first = S0 if solid else 0                                                         # the first fluid component
         n = specialcf.normal(2)
+        own = _Compiled(lhs)                                                               # the terms of one side
+        if solid:
+            (sP, q1, q2, v, gam, vhat, L, T1), (tP, r1, r2, z, eta, muh, M, N1) = trial[:S0], test[:S0]
+            sigma, tau = stress(sP, q1, q2), stress(tP, r1, r2)
+            G0, A, b, rho, rules = self._law(solid.mesh, solid.D, al, Fh, Fs)
+            tau_S = self.mu / al if self.tau_S is None else self.tau_S(al) if callable(self.tau_S) else self.tau_S
+            dV, dS = dx(definedonelements=solid.D, intrules=rules), dx(element_boundary=True, definedonelements=solid.D)
+            flux = sigma * n - tau_S * (v - vhat)
+            own += (InnerProduct(L, tau) - InnerProduct(grad(v), tau)) * dx(definedonelements=solid.D)
+            own += (v - vhat) * (tau * n) * dS
+            own += (InnerProduct(L, M) - (A * _vector(sigma)) * _vector(M) - gam * (b * _vector(M))) * dV
+            rhs += G0 * _vector(M) * dV
+            own += InnerProduct(sigma, skew(eta)) * dV
+            own += (rho * al * v * z + InnerProduct(sigma, grad(z))) * dV - flux * z * dS
+            rhs += (rho * (al * hv + self.gravity) + self.f_S) * z * dV
+            own += flux * muh * interior_ds(solid.mesh, solid.D)
+            own += InnerProduct(T1 - sigma, N1) * dx(definedonelements=C1)
+            v_at, t1 = vhat.Transfer(p1, gradient=L), T1.Extrapolate(p1.target) * p1.target_normal - tau_S * (v - vhat)
+            if solid.held is not None:
+                own += v_at * muh * boundary_ds(solid.mesh, solid.D, solid.held)
+            if not fluid:                                      # sigma_S n = 0
+                own += t1 * muh * boundary_ds(solid.mesh, solid.D, solid.coupled)
 
-        # solid
-        (sP, q1, q2, v, gam, vhat, L, T1), (tP, r1, r2, z, eta, muh, M, N1) = trial[:S0], test[:S0]
-        sigma, tau = stress(sP, q1, q2), stress(tP, r1, r2)
-        G0, A, b, rho, rules = self._law(m1, D1, al, Fh, Fs)
-        tau_S = self.mu / al if self.tau_S is None else self.tau_S
-        dV, dS = dx(definedonelements=D1, intrules=rules), dx(element_boundary=True, definedonelements=D1)
-        flux = sigma * n - tau_S * (v - vhat)
-        lhs += (InnerProduct(L, tau) - InnerProduct(grad(v), tau)) * dV + (v - vhat) * (tau * n) * dS
-        lhs += (InnerProduct(L, M) - (A * _vector(sigma)) * _vector(M) - gam * (b * _vector(M))) * dV
-        rhs += G0 * _vector(M) * dV
-        lhs += InnerProduct(sigma, skew(eta)) * dV
-        lhs += (rho * al * v * z + InnerProduct(sigma, grad(z))) * dV - flux * z * dS
-        rhs += (rho * al * hv + self.f_S) * z * dV
-        lhs += flux * muh * interior_ds(m1, D1)
+        if fluid:
+            nu, tau_F, rF, m2, D2 = self.mu_F, self.tau_F, self.rho_F, fluid.mesh, fluid.D
+            fl, ft, T2, N2 = trial[first:-1], test[first:-1], trial[-1], test[-1]
+            u, uhat, z, muh2 = fl[3], fl[5], ft[3], ft[5]
+            dV = dx(definedonelements=D2, bonus_intorder=k2)
+            dS = dx(element_boundary=True, definedonelements=D2, bonus_intorder=k2)
+            flux = hdg_rows(own, rhs, fl, ft, INF, nu, self.f_F, tau_F / nu, D2)
+            wind = us - CF((w.components[0], w.components[1]))
+            div_w = grad(w.components[0])[0] + grad(w.components[1])[1]
+            own += rF * ((al + 0.5 * div_w) * u * z + 0.5 * (grad(u) * wind) * z - 0.5 * (grad(z) * wind) * u) * dV
+            own += 0.5 * rF * (wind * n) * uhat * z * dS
+            own += -0.5 * rF * (wind * n) * u * muh2 * interior_ds(m2, D2, bonus_intorder=k2)
+            rhs += rF * al * hu * z * dV
+            own += flux * muh2 * interior_ds(m2, D2)
+            open_ = _outer(fluid) - m2.Boundaries(self.walls)
+            if open_.Mask().NumSet():                          # sigma_F n = g_out
+                own += flux * muh2 * boundary_ds(m2, D2, open_)
+                rhs += self.g_out * muh2 * boundary_ds(m2, D2, open_, bonus_intorder=2)
+            own += InnerProduct(T2 - stress(*fl[:3]), N2) * dx(definedonelements=C2)
+            u_at = uhat.Transfer(p2, gradient=compliance(T2, INF, nu) + skew(fl[4]))
+            held = fluid.held if solid else fluid.facets
+            if held is not None:
+                own += u_at * muh2 * boundary_ds(m2, D2, held)
+        if solid and fluid:
+            # Gamma_h^1, tractions at xbar:  sigma_S n - sigma_F n = g_N
+            t2 = T2.Extrapolate(p1.target) * p1.target_normal + tau_F * (u.Extrapolate() - uhat.Extrapolate())
+            lhs += ((t1 - t2) * muh).Compile() * dI[0]
+            if self.g_N is not None:
+                rhs += self.g_N(*p1.target) * p1.target_normal * muh * dI[0]
+            # Gamma_h^2, velocities at xbar:  v - u = g_D
+            lhs += ((v_at - u_at) * muh2).Compile() * dI[1]
+            if self.g_D is not None:
+                rhs += self.g_D(*p2.target) * muh2 * dI[1]
 
-        # fluid
-        nu, tau_F, rF = self.mu_F, self.tau_F, self.rho_F
-        fl, ft, T2, N2 = trial[S0:-1], test[S0:-1], trial[-1], test[-1]
-        u, uhat, z, muh2 = fl[3], fl[5], ft[3], ft[5]
-        dV = dx(definedonelements=D2, bonus_intorder=k2)
-        dS = dx(element_boundary=True, definedonelements=D2, bonus_intorder=k2)
-        flux = hdg_rows(lhs, rhs, fl, ft, INF, nu, self.f_F, tau_F / nu, D2)
-        wind = us - CF((w.components[0], w.components[1]))
-        div_w = grad(w.components[0])[0] + grad(w.components[1])[1]
-        lhs += rF * ((al + 0.5 * div_w) * u * z + 0.5 * (grad(u) * wind) * z - 0.5 * (grad(z) * wind) * u) * dV
-        lhs += 0.5 * rF * (wind * n) * uhat * z * dS
-        lhs += -0.5 * rF * (wind * n) * u * muh2 * interior_ds(m2, D2, bonus_intorder=k2)
-        rhs += rF * al * hu * z * dV
-        lhs += flux * muh2 * interior_ds(m2, D2)
-
-        # Gamma_h^1, tractions at xbar:  sigma_S n - sigma_F n = g_N
-        xbar, nu1 = p1.target, p1.target_normal
-        lhs += InnerProduct(T1 - sigma, N1) * dx(definedonelements=C1)
-        lhs += InnerProduct(T2 - stress(*fl[:3]), N2) * dx(definedonelements=C2)
-        t1 = T1.Extrapolate(xbar) * nu1 - tau_S * (v - vhat)
-        t2 = T2.Extrapolate(xbar) * nu1 + tau_F * (u.Extrapolate() - uhat.Extrapolate())
-        lhs += (t1 - t2) * muh * dI[0]
-        if self.g_N is not None:
-            rhs += self.g_N(*xbar) * nu1 * muh * dI[0]
-        # Gamma_h^2, velocities at xbar:  v - u = g_D
-        lhs += (vhat.Transfer(p1, gradient=L)
-                - uhat.Transfer(p2, gradient=compliance(T2, INF, nu) + skew(fl[4]))) * muh2 * dI[1]
-        if self.g_D is not None:
-            rhs += self.g_D(*p2.target) * muh2 * dI[1]
-
-        gfu = I.GridFunction(fes)
-        gfu.components[S0 + 5].Set(self.g, BND, definedon=m2.Boundaries(".*"))
         free = fes.FreeDofs(True)
-        _clear_unused(free, sp1.Range(1), top1, 0)
-        _clear_unused(free, sp2.Range(1), top2, fes1.ndof)
+        if solid:
+            _clear_unused(free, sp1.Range(1), top1, 0)
+        if fluid:
+            gfu.components[first + 5].Set(self.g, BND, definedon=fluid.mesh.Boundaries(self.walls))
+            _clear_unused(free, sp2.Range(1), top2, fes1.ndof if solid else 0)
         lhs.Assemble(), rhs.Assemble()
         f = rhs.vec.CreateVector()
         f.data = rhs.vec - lhs.mat * gfu.vec
         inverse = lhs.mat.Inverse(free, inverse="umfpack")
-        one = IdentityMatrix(sum(s.ndof for s in fes.spaces))
+        one = IdentityMatrix(len(f))
         gfu.vec.data += lhs.harmonic_extension * gfu.vec
         gfu.vec.data += (one + lhs.harmonic_extension) @ (inverse + lhs.inner_solve) @ (one + lhs.harmonic_extension_trans) * f
-        c = gfu.components
-        return dict(gfu=gfu, sigma_S=stress(*c[:3]), v=c[3], vhat=c[5], L=c[6], sigma_F=stress(*c[S0:S0 + 3]), u=c[S0 + 3],
-                    gamma_F=c[S0 + 4], uhat=c[S0 + 5], p=-0.5 * Trace(stress(*c[S0:S0 + 3])))
+
+        out = dict(gfu=gfu)
+        if solid:
+            c = gfu.components
+            out.update(sigma_S=stress(*c[:3]), v=c[3], vhat=c[5], L=c[6])
+        if fluid:
+            c = gfu.components[first:]
+            sigma_F = stress(*c[:3])
+            traction = SideEval(c[8], p2.target, m2, D2) * p2.target_normal + tau_F * (c[3] - c[5])
+            out.update(sigma_F=sigma_F, u=c[3], gamma_F=c[4], uhat=c[5], p=-0.5 * Trace(sigma_F), traction=traction, paths_F=p2)
+        return out
 
     def _law(self, mesh, D, al, Fh, Fs):
         """grad v = G_0 + A sigma + b gamma at F* (the matrices as vectors 11, 12, 21, 22), rho_S/J, and the
@@ -292,14 +373,59 @@ class MovingFSI:
         return CF(tuple(map(on, G0.T))), CF(tuple(map(on, A.reshape(-1, 16).T)), dims=(4, 4)), CF(tuple(map(on, b.T))), on(rho), rules
 
     def diagnostics(self, energy=None):
-        """Time, area of the solid, kinetic energy of solid and fluid, elastic energy; energy(F) per volume at rest."""
+        """Time, area of the solid, kinetic energy of solid and fluid, elastic energy; energy(F) per volume at rest.
+        For both sides present and a closed smooth curve (Fourier)."""
         S = self.levels[0]
-        (m1, D1), (m2, D2) = S["solid"], S["fluid"]
+        (m1, D1), (m2, D2) = S["solid"][:2], S["fluid"][:2]
         F = _matrix(S["F"])
         on1, on2 = dx(definedonelements=D1, bonus_intorder=4), dx(definedonelements=D2)
         W = 0 if energy is None else Integrate(energy(F) / Det(F) * on1, m1)
         return (self.time, S["curve"].area(), Integrate(self.rho_S / 2 * S["v"] * S["v"] / Det(F) * on1, m1),
                 Integrate(self.rho_F / 2 * S["u"] * S["u"] * on2, m2), W)
+
+    def load(self):
+        """The force of the fluid on Gamma (all of it, held parts too): the integral of sigma_F n over Gamma."""
+        side, sol = self.levels[0]["fluid"], self.levels[0]["solution"]
+        n, p = specialcf.normal(2), sol["paths_F"]
+        along = CF((-n[1], n[0]))
+        stretch = Norm(along + p.grad_d * along)               # length on Gamma per length on Gamma_h
+        q = FacetFESpace(side.mesh, order=0).TestFunction()
+        out = []
+        for i in (0, 1):
+            f = LinearForm(q.space)
+            f += sol["traction"][i] * stretch * q * boundary_ds(side.mesh, side.D, side.facets, bonus_intorder=6)
+            f.Assemble()
+            out.append(sum(f.vec))
+        return out
+
+
+class _Compiled:
+    """A BilinearForm whose integrands are compiled as they are added: common parts (the coefficients of the law,
+    the bubbles) are evaluated once per point and not once per pair of components, about 5 times faster."""
+
+    def __init__(self, form):
+        self.form = form
+
+    def __iadd__(self, integrals):
+        self.form += integrals.Compile()
+        return self
+
+
+def _paths_to_gamma(side, k):
+    return transfer_paths(side.mesh, side.gamma, side.D, order=k + 4, facets=side.facets)
+
+
+def _restricted(path, facets):
+    """The path on some of its facets only."""
+    path = copy(path)
+    path.facets = facet_set(path.mesh, facets)
+    return path
+
+
+def _outer(side):
+    """The boundary of the mesh without Gamma_h."""
+    mesh = side.mesh
+    return mesh.Boundaries(".*") - side.facets if isinstance(side.facets, Region) else mesh.Boundaries(".*")
 
 
 def _matrix(gf):
@@ -327,9 +453,9 @@ def _at_quadrature_points(mesh, D, order, functions):
     return rules, on, [np.asarray(f(points)).reshape(len(points), -1) for f in functions]
 
 
-def _at_gamma(mesh, D):
-    """The elements of D with a face on Gamma_h."""
-    faces, _ = boundary_facets(mesh, D)
+def _at_gamma(side):
+    """The elements of the Side with a face on Gamma_h."""
+    mesh, D, faces = side.mesh, side.D, facet_set(side.mesh, side.facets)
     on = BitArray(mesh.ne)
     on.Clear()
     for f in mesh.facets:
@@ -358,11 +484,10 @@ def _sum(weights, fields):
     return out
 
 
-def _carried(old, D_old, new, order, dim, shift):
-    mesh, D = new
-    V = VectorL2(mesh, order=order) if dim == 2 else MatrixValued(L2(mesh, order=order), dim=2)
+def _carried(old, old_side, side, order, shift):
+    V = VectorL2(side.mesh, order=order) if old.dim == 2 else MatrixValued(L2(side.mesh, order=order), dim=2)
     gf = GridFunction(V)
-    carry(old, D_old, gf, D, "polynomial", shift=shift)
+    carry(old, old_side.D, gf, side.D, "polynomial", shift=shift, facets=old_side.facets)
     return gf
 
 
@@ -440,7 +565,7 @@ def errors(S, exact, curve):
     gu = CF((u[0].Diff(x), u[0].Diff(y), u[1].Diff(x), u[1].Diff(y)), dims=(2, 2))
     dev = lambda q: q - 0.5 * Trace(q) * Id(2)
     out = []
-    for (mesh, D), pairs in ((now["solid"], ((now["v"], v), (_matrix(now["F"]), F), (sol["sigma_S"], sS))),
+    for (mesh, D, *_), pairs in ((now["solid"], ((now["v"], v), (_matrix(now["F"]), F), (sol["sigma_S"], sS))),
                              (now["fluid"], ((now["u"], u), (dev(sol["sigma_F"]), S.mu_F * (gu + gu.trans)), (sol["p"], p)))):
         for a, b in pairs:
             l2 = lambda q: Integrate((InnerProduct(q, q) if q.dim > 1 else q * q) * dx(definedonelements=D, bonus_intorder=4), mesh)

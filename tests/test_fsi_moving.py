@@ -29,7 +29,7 @@ def test_exact_solution():
     S, e = run((2, 1), 0.28, 4, 0.25)
     assert all(a < b for a, b in zip(e, (3e-3, 1.2e-4, 6e-4, 8e-3, 1.3e-2, 2e-2, 3e-4)))
     now = S.levels[0]
-    mesh, D = now["solid"]
+    mesh, D = now["solid"][:2]
     q = now["solution"]["sigma_S"] - S.law(now["F"])
     dV = dx(definedonelements=D, bonus_intorder=4)
     assert abs(Integrate(Trace(q) * dV, mesh)) < 0.05 and sqrt(Integrate(InnerProduct(q, q) * dV, mesh)) < 0.1
@@ -65,3 +65,16 @@ def test_released_body_loses_energy(law, energy):
         totals.append(sum(S.diagnostics(energy)[2:]))
     assert all(b < a for a, b in zip(totals, totals[1:]))
     assert abs(S.levels[0]["curve"].area() / area - 1) < 2e-3
+
+
+def test_three_velocity_levels():
+    """feet=3 solves the same problem with an error of the same size."""
+    data = example.manufactured(example.neo_hooke(MU, 2 * MU), 1.0)
+    exact, curve = data.pop("exact"), data.pop("curve")
+    e = []
+    for feet in (2, 3):
+        S = example.MovingFSI(mu=MU, dt=0.5 / 6, maxh=0.28, orders=(3, 2), tau_F=3.0, feet=feet, **data)
+        for _ in range(6):
+            S.step()
+        e.append(example.errors(S, exact, curve))
+    assert all(b < 2 * a for a, b in zip(*e))

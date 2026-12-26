@@ -38,7 +38,8 @@ from ngsolve import BitArray, CF, Cof, CoefficientFunction, Id, InnerProduct, sp
 from ngsolve.comp import ProxyFunction
 
 from ._ngstpm import ComponentSpace, Extrapolate, Leaves, OwnElements, SideEval
-from .curves import BSplineCurve, ParametricCurve, PointCloud
+from .corners import outline_mesh
+from .curves import BSplineCurve, CurvePiece, Outline, ParametricCurve, PointCloud
 from .extended import extended_elements
 from .geometry import boundary_ds, boundary_facets, facet_set, interior_ds, restrict, snapped_domains, unfitted_domain
 from .snapping import mesh_snapping
@@ -51,7 +52,7 @@ from .universal import equilateral_mesh, universal_domains, universal_mesh
 __all__ = ["BSplineCurve", "Interface", "ParametricCurve", "PointCloud", "TransferPath", "boundary_ds",
            "boundary_facets", "extended_elements", "interior_ds", "mesh_snapping", "normal", "pair", "plot", "restrict", "shifted_eval", "snapped_domains",
            "transfer_paths", "unfitted_domain"]
-__all__ += ["carry", "equilateral_mesh", "on_gamma", "values", "universal_domains", "universal_mesh"]
+__all__ += ["CurvePiece", "Outline", "carry", "equilateral_mesh", "on_gamma", "outline_mesh", "values", "universal_domains", "universal_mesh"]
 
 
 def shifted_eval(f, back=None, forth=None):
