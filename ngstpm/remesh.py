@@ -22,12 +22,15 @@ displacement since the old time (feet of particle paths, or a motion that follow
 2D, straight triangles. The two meshes need not have anything in common.
 """
 
+from inspect import signature
+
 import numpy as np
-from ngsolve import (CF, FACET, TRIG, VOL, BilinearForm, BitArray, FacetFESpace, GridFunction, InnerProduct,
+from ngsolve import (CF, FACET, TRIG, VOL, BilinearForm, BitArray, L2, FacetFESpace, GridFunction, InnerProduct,
                      IntegrationRule, LinearForm, NodeId, dx, x, y)
 from ngsolve.comp import IntegrationRuleSpace
 
-from .geometry import boundary_ds, boundary_facets, facet_set
+from ._ngstpm import Leaves
+from .geometry import boundary_ds, boundary_facets, facet_set, whole_mesh
 
 CHUNK = 256             # new triangles handled at once
 SAME = 1e-13            # vertices equal up to SAME * (size of the mesh) are the same
@@ -39,15 +42,16 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
     (a GridFunction on the elements D_old of another mesh), continued outside D_old as said above.
 
     old, new: L2 or VectorL2 spaces, restricted to D_old and D_new or not; new needs all its dofs on an
-    element to itself.
+    element to itself. D_old, D_new: element BitArrays (None: the whole mesh).
     gamma: the old Gamma, for outside="polynomial" and "transfer", an explicit geometry
     (ParametricCurve, ...) or a level set. It chooses the element that is continued: the old one next
     to the point of Gamma closest to the centroid of the new triangle, one for the whole triangle.
     Optional for "polynomial": without it, the old element of the face of Gamma_h nearest to the centroid.
-    gradient: outside="transfer" only, the discrete gradient of old (a GridFunction, VectorL2 on D_old;
-    minus the flux q = -grad u; with trace also for vector fields, grad u by rows).
-    data: the value of old on the old Gamma, a function of points
-    (n, 2) -> (n,); default 0. Scalar fields only.
+    gradient: outside="transfer" only, the discrete gradient of old, grad u and not the flux q = -grad u:
+    a GridFunction (VectorL2 on D_old; with trace also for vector fields, grad u by rows), or a CF such
+    as -q, which is projected on polynomials of the degree of its GridFunctions, at least that of old.
+    data: the value of old on the old Gamma, a function g(X, Y) of the coordinates or of points
+    (n, 2) -> (n,), on numpy arrays; default 0. Scalar fields only.
     trace: outside="transfer", instead of gamma and data: the old uhat (a GridFunction, FacetFESpace). Each new
     triangle takes the face F of the old Gamma_h nearest to its centroid: the value at x is uhat(y) +
     int_y^x (E q) . dl, y the orthogonal projection of x on the line of F, E q from the old element of F.
@@ -70,6 +74,8 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
         raise ValueError("carry: outside='transfer' without trace is for scalar fields")
     if old.dim != new.dim:
         raise ValueError(f"carry: old has {old.dim} components, new has {new.dim}")
+    D_old, D_new = (whole_mesh(f.space.mesh) if D is None else D for f, D in ((old, D_old), (new, D_new)))
+    gradient = _gradient(gradient, old, D_old)
     O, N = _Triangles(old.space.mesh, D_old), _Triangles(new.space.mesh, D_new)
     k = max(old.space.globalorder, 0 if gradient is None else gradient.space.globalorder + 1)
     kn = new.space.globalorder
@@ -143,18 +149,43 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
 
 def values(gf, D, X, facets=None):
     """The GridFunction gf (an L2 field on the elements D of its mesh) at the points X (n, 2): (n, dim).
-    Points outside D_h take the polynomial of the element of the nearest face of Gamma_h (facets: as for carry)."""
+    Points outside D_h take the polynomial of the element of the nearest face of Gamma_h (facets: as for carry).
+    D=None: the whole mesh."""
+    D, X = whole_mesh(gf.space.mesh) if D is None else D, np.asarray(X, dtype=float)
     O = _Triangles(gf.space.mesh, D)
     return _at(gf, O, _locate(O, D, X, facets), X)
 
 
 def on_gamma(X, D, trace, gradient, facets=None):
     """The solution at the points X (n, 2) of Gamma: trace (uhat, FacetFESpace) at the projection of X on the
-    nearest face of Gamma_h plus the path integral of gradient. (n, dim). facets: as for carry."""
+    nearest face of Gamma_h plus the path integral of gradient. (n, dim). gradient, facets: as for carry.
+    D=None: the whole mesh."""
+    D, X = whole_mesh(trace.space.mesh) if D is None else D, np.asarray(X, dtype=float)
+    gradient = _gradient(gradient, trace, D)
     O = _Triangles(trace.space.mesh, D)
     k = max(trace.space.globalorder, gradient.space.globalorder + 1)
     transfer = _FaceTransfer(gradient, trace, O, D, k, facets)
     return transfer(transfer.nearest(X), X)
+
+
+def _gradient(gradient, u, D):
+    """gradient as a GridFunction: a CF (e.g. -q_h) is projected, elementwise on D."""
+    if gradient is None or isinstance(gradient, GridFunction):
+        return gradient
+    order = max([u.space.globalorder] + [g.space.globalorder for g in Leaves(gradient)[2]])
+    g = GridFunction(L2(u.space.mesh, order=order, dim=gradient.dim))
+    g.Set(CF(tuple(gradient[i] for i in range(gradient.dim))), definedonelements=D)
+    return g
+
+
+def _on_points(data):
+    """data, g(X, Y) or a function of points (n, 2), as the latter."""
+    try:
+        needed = [p for p in signature(data).parameters.values()
+                  if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty]
+    except (TypeError, ValueError):
+        return data
+    return (lambda P: data(P[:, 0], P[:, 1])) if len(needed) == 2 else data
 
 
 def _locate(O, D, X, facets=None):
@@ -176,7 +207,7 @@ class _Triangles:
     def __init__(self, mesh, D):
         E, X = mesh.ngmesh.Elements2D().NumPy(), mesh.ngmesh.Coordinates()
         if mesh.dim != 2 or len(X) != mesh.nv or not (E["np"] == 3).all():
-            raise ValueError("carry: 2D meshes of straight triangles only")
+            raise ValueError("ngstpm.remesh: 2D meshes of straight triangles only")
         self.mesh, self.V = mesh, X[E["nodes"][:, :3].astype(int) - 1][:, :, :2]
         self.active = np.flatnonzero(np.array(list(D), dtype=bool))
         V, self.inverse = self.V[self.active], np.full((len(self.V), 2, 2), np.nan)     # others may have no area
@@ -220,7 +251,8 @@ class _Transfer:
     """outside="transfer": g(y) + int_y^x (E q) . dl with the polynomial E q of the given element."""
 
     def __init__(self, gradient, triangles, closest, data, k):
-        self.q, self.O, self.closest, self.data = gradient, triangles, closest, data
+        self.q, self.O, self.closest = gradient, triangles, closest
+        self.data = None if data is None else _on_points(data)
         t, w = np.polynomial.legendre.leggauss(k // 2 + 1)
         self.t, self.w = 0.5 * (t + 1), 0.5 * w
 
@@ -228,7 +260,7 @@ class _Transfer:
         Y = self.closest(X)
         if np.isnan(Y).any():
             raise RuntimeError(f"carry: no closest point of the old Gamma found for {X[np.isnan(Y).any(axis=1)][0]}")
-        u = np.zeros(len(X)) if self.data is None else np.array(self.data(Y), dtype=float)
+        u = np.zeros(len(X)) if self.data is None else self.data(Y) * np.ones(len(X))
         for t, w in zip(self.t, self.w):
             u += w * (_at(self.q, self.O, e, Y + t * (X - Y)) * (X - Y)).sum(axis=1)
         return u[:, None]
@@ -242,7 +274,8 @@ class _Faces:
         facets = boundary_facets(mesh, D)[0] if facets is None else facet_set(mesh, facets)
         faces = np.flatnonzero(np.array(list(facets), dtype=bool))
         if not len(faces):
-            raise ValueError("carry: D_old has no face Gamma_h")
+            raise ValueError("ngstpm.remesh: this element set has no face Gamma_h; if Gamma_h is part of the "
+                             "boundary of the mesh (outline_mesh), pass facets=mesh.Boundaries(...)")
         active = np.zeros(len(triangles.V), dtype=bool)
         active[triangles.active] = True
         X = mesh.ngmesh.Coordinates()

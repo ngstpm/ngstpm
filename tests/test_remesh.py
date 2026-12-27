@@ -243,3 +243,32 @@ def test_degenerate_triangles_outside_D():
     carry(u, D0, new, D1)
     assert norm(new - (1 + x - 2 * y), m1, D1) < 1e-12
     assert values(u, D0, np.array([[0.1, 0.2]]))[0, 0] == pytest.approx(0.7)
+
+
+def test_flux_and_data_as_elsewhere():
+    """gradient=-q_h and data=g(X, Y), as for Transfer and g(*p.target); no D for the whole mesh; points as a list."""
+    (m0, D0), (m1, D1) = universal_mesh(BACKGROUND, OLD), universal_mesh(BACKGROUND, NEW)
+    p = polynomial(2)
+    u, q, new = GridFunction(L2(m0, order=2)), GridFunction(VectorL2(m0, order=1)), GridFunction(L2(m1, order=2))
+    uhat = GridFunction(FacetFESpace(m0, order=2))
+    u.Set(p(x, y)), q.Set(CF((-p(x, y).Diff(x), -p(x, y).Diff(y)))), uhat.Set(p(x, y), dual=True)
+    for extra in (dict(gamma=OLD, data=p), dict(trace=uhat)):
+        carry(u, D0, new, D1, "transfer", gradient=-q, **extra)
+        assert norm(new - p(x, y), m1, D1) < 1e-12
+    carry(u, None, new, None)
+    assert norm(new - p(x, y), m1, D1) < 1e-12
+    X = [[0.4, 0.4], [0.76, 0.43]]
+    for v in (values(u, None, X), on_gamma(X, D0, uhat, -q)):
+        assert v[:, 0] == pytest.approx([p(*P) for P in X])
+
+
+def test_vector_gradient_as_cf():
+    (m0, D0), (m1, D1) = universal_mesh(BACKGROUND, OLD), universal_mesh(BACKGROUND, NEW)
+    p = CF((1 + x * y, x - y**2))
+    u, uhat, new = GridFunction(VectorL2(m0, order=2)), GridFunction(FacetFESpace(m0, order=2)**2), GridFunction(VectorL2(m1, order=2))
+    u.Set(p)
+    for i in (0, 1):
+        uhat.components[i].Set(p[i], dual=True)
+    grad = CF((y, x, 1, -2 * y), dims=(2, 2))
+    carry(u, D0, new, D1, "transfer", gradient=grad, trace=uhat)
+    assert norm(new - p, m1, D1) < 1e-12
