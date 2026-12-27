@@ -103,7 +103,7 @@ class ExtendedElements:
 
     def __init__(self, p, order, geometry_order=None, pieces=1, allow_folds=False):
         if p.mesh.dim != 2:
-            raise ValueError("extended_elements: 2D only")
+            raise NotImplementedError("extended_elements: 2D only")
         if p.kind not in KINDS:
             raise ValueError(f"extended_elements: paths of kind {p.kind!r} are not supported; supported: {KINDS}")
         self.mesh, self.kind, self.geo = p.mesh, p.kind, p.geo

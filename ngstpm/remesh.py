@@ -205,9 +205,11 @@ class _Triangles:
     numbers of the elements D."""
 
     def __init__(self, mesh, D):
+        if mesh.dim != 2:
+            raise NotImplementedError("ngstpm.remesh: 2D only")
         E, X = mesh.ngmesh.Elements2D().NumPy(), mesh.ngmesh.Coordinates()
-        if mesh.dim != 2 or len(X) != mesh.nv or not (E["np"] == 3).all():
-            raise ValueError("ngstpm.remesh: 2D meshes of straight triangles only")
+        if len(X) != mesh.nv or not (E["np"] == 3).all():
+            raise ValueError("ngstpm.remesh: the meshes must consist of straight triangles")
         self.mesh, self.V = mesh, X[E["nodes"][:, :3].astype(int) - 1][:, :, :2]
         self.active = np.flatnonzero(np.array(list(D), dtype=bool))
         V, self.inverse = self.V[self.active], np.full((len(self.V), 2, 2), np.nan)     # others may have no area

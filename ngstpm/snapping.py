@@ -566,7 +566,9 @@ def mesh_snapping(mesh, geo, side=1, *, min_angle=10.0, do_inset=True, do_smooth
     Gamma, for check()), refused_edges (cut edges with no end on Gamma) and h_kappa."""
     if side not in (1, 2):
         raise ValueError(f"side must be 1 ({{phi < 0}}) or 2 ({{phi > 0}}), not {side!r}")
-    if mesh.dim != 2 or len(mesh.ngmesh.Coordinates()) != mesh.nv or not (mesh.ngmesh.Elements2D().NumPy()["np"] == 3).all():
+    if mesh.dim != 2:
+        raise NotImplementedError("mesh_snapping: 2D only")
+    if len(mesh.ngmesh.Coordinates()) != mesh.nv or not (mesh.ngmesh.Elements2D().NumPy()["np"] == 3).all():
         raise ValueError("mesh_snapping: the background mesh must consist of straight triangles")
     phi = _level_set(geo, side)
     mesh = Mesh(mesh.ngmesh.Copy())
