@@ -1,9 +1,9 @@
 """Universal meshes (Rangarajan, Lew, IJNME 98 (2014) 236-264): a background mesh of acute
 triangles made to fit Gamma by moving vertices only, the connectivity unchanged.
 
-    universal_mesh(mesh, phi, side)   one side of Gamma; for an interface problem call it once
+    universal_mesh(mesh, geo, side)   one side of Gamma; for an interface problem call it once
                                       per side, each with its own background mesh;
-    universal_domains(mesh, phi)      both sides on one background mesh, sharing Gamma_h;
+    universal_domains(mesh, geo)      both sides on one background mesh, sharing Gamma_h;
     equilateral_mesh(p0, p1, maxh)    a background mesh of (nearly) equilateral triangles.
 
 D_h is the set of triangles with at least one vertex in Omega. Its vertices outside Omega move
@@ -39,10 +39,10 @@ SPLIT_ANGLE = 10.0  # degrees: no split that leaves a smaller angle
 SPLIT_PASSES = 3
 
 
-def universal_mesh(mesh, phi, side=1, *, relax=RELAX, eta=ETA, split_degree=None):
+def universal_mesh(mesh, geo, side=1, *, relax=RELAX, eta=ETA, split_degree=None):
     """The universal mesh of Omega = {phi < 0} (side=2: {phi > 0}) on the background mesh.
 
-    phi: a level set (callable of the coordinate CFs) or an explicit geometry (ParametricCurve,
+    geo: a level set phi (callable of the coordinate CFs) or an explicit geometry (ParametricCurve,
     BSplineCurve, PointCloud), as for unfitted_domain. mesh: straight triangles, acute near
     Gamma (equilateral_mesh); mesh itself is not changed. Its boundary may bound Omega too (a box
     with a hole), but Gamma should stay RELAX * h away from it: the boundary vertices do not move, and
@@ -65,7 +65,7 @@ def universal_mesh(mesh, phi, side=1, *, relax=RELAX, eta=ETA, split_degree=None
     """
     if side not in (1, 2):
         raise ValueError(f"side must be 1 ({{phi < 0}}) or 2 ({{phi > 0}}), not {side!r}")
-    background = _Background(mesh, phi, side)
+    background = _Background(mesh, geo, side)
     D = background.inside[background.tris].any(axis=1)
     new, P = background.fit(D, relax, eta)
     _check(P, background, D, "D_h")
@@ -74,7 +74,7 @@ def universal_mesh(mesh, phi, side=1, *, relax=RELAX, eta=ETA, split_degree=None
     return new, BitArray(D.tolist())
 
 
-def universal_domains(mesh, phi, *, relax=RELAX, eta=ETA, split_degree=None):
+def universal_domains(mesh, geo, *, relax=RELAX, eta=ETA, split_degree=None):
     """One universal mesh for both sides of Gamma: (the new Mesh, D_1, D_2), where D_2 is the
     complement of D_1 and both have the same Gamma_h, with its vertices on Gamma.
 
@@ -83,7 +83,7 @@ def universal_domains(mesh, phi, *, relax=RELAX, eta=ETA, split_degree=None):
     Omega_1 (and moved inside), until there is none. Arguments and errors as for universal_mesh; split_degree looks at
     the faces that reach too far beyond Gamma from either side.
     """
-    background = _Background(mesh, phi, 1)
+    background = _Background(mesh, geo, 1)
     tris, inside = background.tris, background.inside
     while True:
         D = inside[tris].any(axis=1)

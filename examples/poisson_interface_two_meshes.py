@@ -36,7 +36,8 @@ def solve(mesh1, mesh2, order, phi, kappa1, kappa2, f1, f2, gD, gN, g, tau=1.0, 
     tau_i >= |wind . n|/2 is needed. The flux condition stays the diffusive one: it is right when
     wind . nubar is the normal speed of Gamma (0 when Gamma is at rest).
     trace_on: the side whose Gamma_h carries the trace row, the other one carries the flux row. The
-    side with the smaller kappa is the better choice."""
+    side with the smaller kappa is the better choice. The default is side 2; the FSI drivers, with
+    kinematic="fluid", put the trace row on side 1."""
     p1 = transfer_paths(mesh1, phi, D1, facets=mesh1.Boundaries("interface") if D1 is None else None)
     p2 = transfer_paths(mesh2, phi, D2, facets=mesh2.Boundaries("interface") if D2 is None else None)
     D1, D2 = p1.elements, p2.elements

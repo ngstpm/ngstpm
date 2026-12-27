@@ -602,14 +602,11 @@ def main():
     p.add_argument("--kinematic", choices=("fluid", "solid"), default="fluid",
                    help="the faces that test the kinematic row: fluid (default; traction on the solid faces) "
                         "or solid (the rows before 2026-12-17)")
-    p.add_argument("--coupling", choices=("swapped", "legacy"), help=argparse.SUPPRESS)   # deprecated alias
     p.add_argument("--T", type=float, default=0.012)
     p.add_argument("--steps", type=int, default=None, help="stop after this many steps (smoke test)")
     p.add_argument("--vtk", action="store_true", help="write VTK fields at the output times")
     p.add_argument("--out", default="results_hemodynamics_3d")
     a = p.parse_args()
-    if a.coupling:
-        a.kinematic = {"swapped": "fluid", "legacy": "solid"}[a.coupling]
     os.makedirs(a.out, exist_ok=True)
     t0 = time.time()
     mF, mS = tube_meshes(a.h, a.h_solid)

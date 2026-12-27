@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from ngsolve import VOL
+from ngsolve.meshes import MakeStructured2DMesh
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
 import elastodynamics_geometry as eg  # noqa: E402
@@ -194,6 +195,33 @@ def test_mesh_snapping_retries_refused_edges(case, h):
     assert inverted == 0 and angle >= 30 and bulge <= 0 and on < 1e-7
     if case == "disk":
         assert every < 1e-7
+
+
+@pytest.mark.parametrize("side", [1, 2])
+def test_mesh_snapping_curve_and_side(side, capfd):
+    """A ParametricCurve gives the mesh of the level set of the same distance, on either side; the background mesh is
+    left alone and nothing is printed."""
+    background = eg.load_mesh("structured:0.2")
+    P0 = background.ngmesh.Coordinates().copy()
+    circle = ngstpm.ParametricCurve(lambda t: (0.7 * np.cos(t), 0.7 * np.sin(t)))
+    level_set = lambda X, Y: (X * X + Y * Y)**0.5 - 0.7  # noqa: E731
+    (m1, D1), (m2, D2) = (ngstpm.mesh_snapping(background, geo, side) for geo in (circle, level_set))
+    assert (background.ngmesh.Coordinates() == P0).all() and capfd.readouterr().out == ""
+    assert list(D1) == list(D2) and any(D1) and not all(D1)
+    assert abs(m1.ngmesh.Coordinates() - m2.ngmesh.Coordinates()).max() < 1e-6
+    inverted, angle, bulge, on, _ = ngstpm.snapping.check(m1, circle if side == 1 else -circle, m1.off_gamma)
+    assert inverted == 0 and angle > 25 and bulge <= 0 and on < 1e-7
+
+
+def test_mesh_snapping_arguments():
+    mesh = eg.load_mesh("structured:0.5")
+    points = np.array([(np.cos(t), np.sin(t)) for t in np.linspace(0, 6, 40)])
+    with pytest.raises(ValueError, match="PointCloud"):
+        ngstpm.mesh_snapping(mesh, ngstpm.PointCloud(points))
+    with pytest.raises(ValueError, match="side"):
+        ngstpm.mesh_snapping(mesh, lambda X, Y: X, 10.0)
+    with pytest.raises(ValueError, match="triangles"):
+        ngstpm.mesh_snapping(MakeStructured2DMesh(nx=4, ny=4), lambda X, Y: X - 0.4)
 
 
 def test_inset_angle_guard_binds():

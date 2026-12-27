@@ -77,7 +77,7 @@ def interp_mesh(h, R):
     return mesh, DF, ~DF
 
 
-def setup(mesh_kind, h, order, dt, R, mat=hd.MATERIAL):
+def setup(mesh_kind, h, order, dt, R, mat=hd.MATERIAL, kinematic="fluid"):
     if mesh_kind == "interp":
         mesh, DF, DS = interp_mesh(h, R)
         phi = stenosis_phi(R)
@@ -87,7 +87,7 @@ def setup(mesh_kind, h, order, dt, R, mat=hd.MATERIAL):
     zero = CF((0, 0))
     g = lambda X, Y: CF((X - X, Y - Y))          # g = 0 (a constant 0 CF leaves the form without a test function)
     run = FSITransient(mesh, order, phi, DF, DS, mat, zero, zero, g, None, bcF, bcS, dt,
-                       tau=(1.0, 1.0 / mat["mu_S"]), kind="vertical")
+                       tau=(1.0, 1.0 / mat["mu_S"]), kind="vertical", kinematic=kinematic)
     run.R = R
     return run
 

@@ -152,7 +152,7 @@ def test_4_wrong_kind_and_3d_raise(mesh):
     m3 = Mesh(unit_cube.GenerateMesh(maxh=0.5))
     D = BitArray(m3.ne)
     D.Set()
-    with pytest.raises(ValueError, match="2D"):
+    with pytest.raises(NotImplementedError, match="2D"):
         extended_elements(TransferPath(m3, D, BitArray(m3.nfacet), None, "closest", None, None, None, None), order=1)
 
 

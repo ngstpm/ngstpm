@@ -12,8 +12,8 @@ def unfitted_domain(mesh, phi, side=1, max_normal_deviation=None):
     side=2 that of the other side, {phi > 0} (for any kind of geometry).
 
     phi: callable of the coordinate CFs, phi(x, y) -> CF, or an explicit
-    geometry (ParametricCurve, BSplineCurve, PointCloud), which stands for
-    its signed distance.
+    geometry (ParametricCurve, BSplineCurve, PointCloud, Outline), which stands
+    for its signed distance.
     max_normal_deviation: None (default) keeps every element; an angle in
     [0, 90] degrees prunes D_h by prune_infeasible_elements (85 makes the
     carved spheres of tests/test_pairing_3d pair: it removes the faces of

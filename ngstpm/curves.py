@@ -142,7 +142,9 @@ class Outline(_Geometry):
     through counterclockwise; Omega_1 is the region it encloses.
 
     closest(X): the closest point and the normal of the piece it lies on. Near a corner the normal jumps, so
-    transfer_paths takes for a face of Gamma_h the piece that both its ends lie on (closest_of_faces)."""
+    transfer_paths takes for a face of Gamma_h the piece that both its ends lie on (closest_of_faces). That needs
+    a mesh with a vertex on every corner, from outline_mesh: on a carved mesh (unfitted_domain) the paths miss a
+    part of size O(h^2) at each corner, and pair raises."""
 
     dim = 2
 
@@ -175,7 +177,7 @@ class Outline(_Geometry):
         return P, self._sign * N
 
     def contains(self, X, chunk=500):
-        """True for the points X (n, 2) inside (of the polygon of the samples)."""
+        """True for the points X (n, 2) inside (of the polygon of the samples), for -outline too."""
         A = np.vstack([p._samples[:-1] for p in self.pieces])
         D = np.roll(A, -1, axis=0) - A
         out = []
