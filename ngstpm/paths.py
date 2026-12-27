@@ -83,12 +83,12 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
                       Gamma at the target. It assumes Gamma is a graph over
                       x_1..x_{d-1} and d phi / d x_d keeps its sign on each
                       element of Gamma_h (not checked).
-    order: polynomial degree of the elementwise fields ell, sigma.
+    order: polynomial degree of the elementwise fields ell, sigma (not k, the degree of the spaces).
     D: element BitArray (default: the whole mesh).
     facets: facet BitArray of Gamma_h (default: boundary_facets(mesh, D), the
     faces between an element of D and one outside D), or a boundary Region. Pass
     it when Gamma_h is part of the mesh boundary, e.g. mesh.Boundaries("interface")
-    on the mesh of one side (two meshes).
+    on the mesh of one side (two meshes, outline_mesh). A ValueError is raised if there is none.
     check ("quasi-normal"): the fields ell, sigma fit the pointwise paths on the
     faces of each element; p.residual is the largest distance |phi| / |grad phi|
     of a target to Gamma, over the faces of Gamma_h, in units of the size of the
@@ -108,6 +108,9 @@ def transfer_paths(mesh, geo, D=None, *, kind=None, order=ORDER, facets=None, to
     """
     D = whole_mesh(mesh) if D is None else D
     facets = boundary_facets(mesh, D)[0] if facets is None else facet_set(mesh, facets)
+    if not facets.NumSet():
+        raise ValueError("transfer_paths: Gamma_h is empty; if it is part of the boundary of the mesh (outline_mesh, "
+                         "two meshes), pass facets=mesh.Boundaries(...)")
     kinds = getattr(geo, "kinds", LEVEL_SET_KINDS)
     kind = kinds[0] if kind is None else kind
     if kind not in kinds:

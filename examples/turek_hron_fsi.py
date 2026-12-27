@@ -30,7 +30,6 @@ from numpy.polynomial import legendre
 
 from fsi_moving import MovingFSI, Side, saint_venant_kirchhoff
 from ngstpm import CurvePiece, Outline, outline_mesh
-from ngstpm.geometry import whole_mesh
 
 CENTRE, RADIUS, HEIGHT = np.array([0.2, 0.2]), 0.05, 0.41
 END, HALF = 0.6, 0.01                                       # the flag: up to x = END, half its thickness
@@ -73,10 +72,10 @@ class Flag:
         arc = CurvePiece("clamp", *(_arc(ANGLE, -ANGLE, d) for d in range(3))) if side == 1 else \
             CurvePiece("cylinder", *(_arc(ANGLE, a, d) for d in range(3)))
         outline = Outline(self.pieces + [arc])
-        mesh = outline_mesh(background, outline, side)
+        mesh, D = outline_mesh(background, outline, side)
         flag = mesh.Boundaries("bottom|tip|top")
         held = mesh.Boundaries(arc.name)
-        return Side(mesh, whole_mesh(mesh), outline, flag + held, flag, held)
+        return Side(mesh, D, outline, flag + held, flag, held)
 
     def follow(self, points, old):
         best, move = np.full(len(points), np.inf), np.zeros((len(points), 2))

@@ -1,6 +1,6 @@
 """A universal mesh for one side of a Gamma with corners (an Outline).
 
-    outline_mesh(mesh, outline, side)      the mesh of one side, fitted to the outline.
+    outline_mesh(mesh, outline, side)      the mesh of one side, fitted to the outline, and its element set.
 
 Rangarajan and Lew (IJNME 98 (2014)) assume a smooth Gamma. Near a corner their rule, vertices of the cut
 triangles go to their closest points on Gamma, sends many vertices to the same point or to none. Here:
@@ -25,7 +25,8 @@ from netgen.meshing import Element1D, Element2D, FaceDescriptor, MeshPoint, Pnt
 from netgen.meshing import Mesh as NetgenMesh
 from ngsolve import Mesh
 
-from .curves import _nearest
+from .curves import Outline, _nearest
+from .geometry import whole_mesh
 from .universal import ETA, RELAX, _area
 
 CLOSE = 0.2         # inner vertices nearer than CLOSE * h to Gamma go onto it
@@ -38,16 +39,24 @@ SWEEPS = 30
 
 
 def outline_mesh(mesh, outline, side=1, *, eta=0.9 * ETA, relax=RELAX, sweeps=SWEEPS):
-    """The universal mesh of the inside of the Outline (side=2: of the part of the background mesh outside it).
+    """The universal mesh of the inside of the Outline (side=2: of the part of the background mesh outside it;
+    -outline swaps the sides).
 
     mesh: straight triangles; it is not changed. Gamma may not come near its boundary, whose vertices stay.
-    Returns the new Mesh. It covers this side only; its boundary faces on Gamma have the names of their pieces,
-    the others those of the background mesh. Its Gamma_h is therefore mesh.Boundaries("name1|name2|..."), to be
-    passed as facets to transfer_paths and boundary_ds.
+    Returns (the new Mesh, D_h). The mesh covers this side only, so D_h is all of it. Its boundary faces on Gamma have
+    the names of their pieces, the others those of the background mesh. Gamma_h is therefore
+    mesh.Boundaries("name1|name2|..."), to be passed as facets to transfer_paths, boundary_ds and carry.
     Raises RuntimeError if the background does not resolve the outline, and for side=2 often where the region inside
     has a corner of less than about 75 degrees, on fine meshes too (the Delaunay triangulation cuts through it)."""
     if side not in (1, 2):
         raise ValueError(f"side must be 1 (inside) or 2 (outside), not {side!r}")
+    if not isinstance(outline, Outline):
+        raise ValueError(f"outline_mesh: Gamma has to be an Outline, not {type(outline).__name__}; without corners use "
+                         "universal_mesh")
+    if mesh.dim != 2:
+        raise NotImplementedError("outline_mesh: 2D only")
+    if outline._sign < 0:
+        side = 3 - side
     fit = _Fit(mesh, outline, side)
     forced = []
     for _ in range(6):
@@ -60,7 +69,8 @@ def outline_mesh(mesh, outline, side=1, *, eta=0.9 * ETA, relax=RELAX, sweeps=SW
                            "background mesh")
     fit.two_at_corners()
     fit.smooth(sweeps)
-    return fit.mesh()
+    mesh = fit.mesh()
+    return mesh, whole_mesh(mesh)
 
 
 class _Fit:
@@ -70,7 +80,7 @@ class _Fit:
 
     def __init__(self, mesh, outline, side):
         E, X = mesh.ngmesh.Elements2D().NumPy(), mesh.ngmesh.Coordinates()
-        if mesh.dim != 2 or len(X) != mesh.nv or not (E["np"] == 3).all():
+        if len(X) != mesh.nv or not (E["np"] == 3).all():
             raise ValueError("outline_mesh: the background mesh must consist of straight triangles")
         self.background, self.outline, self.side = mesh, outline, side
         self.P, self.T0 = X[:, :2].copy(), E["nodes"][:, :3].astype(int) - 1

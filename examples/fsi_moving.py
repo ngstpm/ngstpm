@@ -46,9 +46,8 @@ from ngsolve.comp import IntegrationRuleSpace, Region
 
 from component_bc import INF
 from elasticity import compliance, free_dofs, hdg_rows, skew, spaces, stress
-from ngstpm import (ParametricCurve, SideEval, boundary_ds, boundary_facets, carry, equilateral_mesh, interior_ds, on_gamma,
+from ngstpm import (ParametricCurve, SideEval, boundary_ds, boundary_facets, carry, equilateral_mesh, facet_set, interior_ds, on_gamma,
                     pair, restrict, transfer_paths, universal_mesh, values)
-from ngstpm.geometry import facet_set
 
 S0 = 8                                              # the number of components of the solid
 BDF = {1: (1.0, (1.0,)), 2: (1.5, (2.0, -0.5))}

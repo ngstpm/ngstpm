@@ -14,22 +14,34 @@ extrapolated) and CoefficientFunctions:
                                int f over the region swept by the paths p (between
                                Gamma_h and Gamma); f as in PathIntegral, or a plain CF
 
-and provides the unfitted geometry: the interior subdomain D_h of {phi < 0},
-the facet measures interior_ds(mesh, D) and boundary_ds(mesh, D) (Gamma_h,
-seen from D), the TransferPath of D from Gamma_h to Gamma = {phi = 0}
-(transfer_paths(mesh, phi, D)), and, for interface problems, the Interface
-pair(p1, p2) of the paths of the subdomains of {phi < 0} and {phi > 0}, with
-its measure I.ds(side=i). Instead of a level set, Gamma can be a
-ParametricCurve, a BSplineCurve or a PointCloud (closest-point paths).
-mesh_snapping(mesh, phi) moves a background mesh so that D_h fits Gamma (snap to
-closest, inset, smooth; module ngstpm.snapping, with check and h_kappa).
-plot(u, p, extend=True) draws a scalar field on D_h and, along the paths, on
-the band up to Gamma (matplotlib, 2D).
-universal_mesh(mesh, phi) fits a background mesh of acute triangles to Gamma by
-moving vertices (module ngstpm.universal), universal_domains(mesh, phi) for both
-sides at once; equilateral_mesh(p0, p1, maxh) is such a background mesh.
-carry(old, D_old, new, D_new) brings a field to the mesh of the next time step (module
-ngstpm.remesh), by L2 projection, and beyond the old Gamma by zero or along transfer paths.
+and provides the unfitted geometry. geo is Gamma: a level set phi, {phi = 0}, with
+Omega_1 = {phi < 0}, or a ParametricCurve, BSplineCurve, PointCloud, or an Outline of
+CurvePieces (corners); -geo swaps the sides.
+
+Element set and mesh of a side (none of these changes the mesh it is given):
+    unfitted_domain(mesh, geo, side)   (D_h, Gamma_h, its indicator) on the mesh as it is
+    snapped_domains(mesh, geo)         (mesh, D_1, D_2), the cut elements collapsed onto Gamma
+    mesh_snapping(mesh, geo, side)     (mesh, D_h), carved, vertices snapped to Gamma, smoothed;
+                                       ngstpm.snapping has check, h_kappa and gap_stats for it
+    universal_mesh(mesh, geo, side)    (mesh, D_h), triangles with a vertex in Omega fitted to Gamma
+    universal_domains(mesh, geo)       (mesh, D_1, D_2), both sides on one mesh
+    outline_mesh(mesh, outline, side)  (mesh, D_h), Gamma with corners; a mesh of this side only
+    equilateral_mesh(p0, p1, maxh)     a background mesh of acute triangles
+Paths and measures:
+    transfer_paths(mesh, geo, D)       the TransferPath of D from Gamma_h to Gamma
+    normal(phi, *X)                    the unit normal of a level set at the point X (CFs)
+    interior_ds, boundary_ds(mesh, D)  the faces inside D_h, and Gamma_h, seen from D
+    boundary_facets, whole_mesh, facet_set, restrict    facets, element sets and spaces of D
+    pair(p1, p2)                       the Interface of the paths of two sides, measure I.ds(side=i)
+    extended_elements(p, order)        elements extended up to Gamma, for Neumann conditions
+Moving domains:
+    carry(old, D_old, new, D_new)      a field to the mesh of the next time step
+    values, on_gamma                   a field at any points, a solution on Gamma
+Others:
+    plot(u, p, extend=True)            a scalar field on D_h and, along the paths, up to Gamma
+    shifted_eval(u, forth=d)           ngsxfem's spelling of u.Extrapolate(x + d)
+    SideEval(cf, target, mesh, D)      cf of the element of D at a facet, evaluated at target
+                                       (None: at the integration point, the start of the path)
 """
 
 import ngsolve  # noqa: F401  (registers the NGSolve types used by _ngstpm)
@@ -41,7 +53,8 @@ from ._ngstpm import ComponentSpace, Extrapolate, Leaves, OwnElements, SideEval
 from .corners import outline_mesh
 from .curves import BSplineCurve, CurvePiece, Outline, ParametricCurve, PointCloud
 from .extended import extended_elements
-from .geometry import boundary_ds, boundary_facets, facet_set, interior_ds, restrict, snapped_domains, unfitted_domain
+from .geometry import (boundary_ds, boundary_facets, facet_set, interior_ds, restrict, snapped_domains, unfitted_domain,
+                       whole_mesh)
 from .snapping import mesh_snapping
 from .interface import Interface, pair
 from .paths import TransferPath, normal, transfer_paths
@@ -49,10 +62,11 @@ from .plot import plot
 from .remesh import carry, on_gamma, values
 from .universal import equilateral_mesh, universal_domains, universal_mesh
 
-__all__ = ["BSplineCurve", "Interface", "ParametricCurve", "PointCloud", "TransferPath", "boundary_ds",
-           "boundary_facets", "extended_elements", "interior_ds", "mesh_snapping", "normal", "pair", "plot", "restrict", "shifted_eval", "snapped_domains",
-           "transfer_paths", "unfitted_domain"]
-__all__ += ["CurvePiece", "Outline", "carry", "equilateral_mesh", "on_gamma", "outline_mesh", "values", "universal_domains", "universal_mesh"]
+__all__ = ["BSplineCurve", "CurvePiece", "Interface", "Outline", "ParametricCurve", "PointCloud", "SideEval",
+           "TransferPath", "boundary_ds", "boundary_facets", "carry", "equilateral_mesh", "extended_elements",
+           "facet_set", "interior_ds", "mesh_snapping", "normal", "on_gamma", "outline_mesh", "pair", "plot",
+           "restrict", "shifted_eval", "snapped_domains", "transfer_paths", "unfitted_domain", "universal_domains",
+           "universal_mesh", "values", "whole_mesh"]
 
 
 def shifted_eval(f, back=None, forth=None):
