@@ -107,15 +107,16 @@ def carve(h, R, grid="right"):
     return background_mesh(h, DF, DS, grid, R), phi, DF, DS          # the same elements, the sides labelled
 
 
-def setup(form, h, order, dt, R, mat=hd.MATERIAL, grid="right"):
+def setup(form, h, order, dt, R, mat=hd.MATERIAL, grid="right", kinematic="fluid"):
     mesh, phi, DF, DS = carve(h, R, grid)
     bcF, bcS = hd.boundary_data(mesh)
     zero = CF((0, 0))
     g = lambda X, Y: CF((X - X, Y - Y))          # g = 0 (a constant 0 CF leaves the form without a test function)
     if form == "vd":
         return FSITransient(mesh, order, phi, DF, DS, mat, zero, zero, g, None, bcF, bcS, dt,
-                            tau=(1.0, 1.0 / mat["mu_S"]), kind="vertical")
-    return FSIVelocity(mesh, order, phi, DF, DS, mat, zero, zero, g, None, bcF, bcS, dt, kind="vertical")
+                            tau=(1.0, 1.0 / mat["mu_S"]), kind="vertical", kinematic=kinematic)
+    return FSIVelocity(mesh, order, phi, DF, DS, mat, zero, zero, g, None, bcF, bcS, dt, kind="vertical",
+                       kinematic=kinematic)
 
 
 def displacement(run):
