@@ -1,7 +1,7 @@
 """Mesh snapping: a background mesh moved so that D_h = {phi < 0 at all vertices} fits Gamma =
 {phi = 0} (an interpolating mesh built from the background mesh).
 
-mesh_snapping(mesh, phi) runs, in this order,
+mesh_snapping(mesh, geo, side) runs, in this order,
     snap_closest  on every edge cut by Gamma the endpoint nearer to Gamma moves onto Gamma
                   (refused if an element would invert or fall below the angle guard);
     inset         the faces of Gamma_h that bulge out of Omega (concave parts of Gamma) are
@@ -12,17 +12,51 @@ check(mesh, phi, exempt) returns the acceptance numbers; h_kappa(mesh, phi) the 
 h kappa_max (the 30-degree bound on the angles of D_h is claimed for h kappa_max <= 0.75);
 gap_stats(mesh, phi) the longest face of Gamma_h and the largest distance of its vertices to Gamma.
 phi: a callable phi(X, Y) on numpy arrays and on the ngsolve coordinates x, y, negative in
-Omega, smooth with grad phi != 0 near Gamma (it need not be a distance). 2D triangle meshes.
+Omega, smooth with grad phi != 0 near Gamma (it need not be a distance). mesh_snapping, check, h_kappa
+and gap_stats also take a ParametricCurve or a BSplineCurve; for the outside of Gamma pass -phi or
+-curve to the last three. 2D triangle meshes.
 """
 import warnings
 
 import numpy as np
 from ngsolve import Mesh
 
+from .curves import CurvePiece, Outline, ParametricCurve
 from .geometry import unfitted_domain
 
 
+class _Distance:
+    """The signed distance of a smooth curve as a phi(X, Y) of numpy arrays, with its projection and its gradient."""
+
+    def __init__(self, geo):
+        self.geo = geo
+
+    def __call__(self, X, Y):
+        X, Y = np.broadcast_arrays(X, Y)
+        return self.geo.signed_distance(np.column_stack((X.ravel(), Y.ravel()))).reshape(X.shape)
+
+    def project(self, X):
+        return self.geo.closest(X[None])[0][0]
+
+    def grad(self, X):
+        return self.geo.closest(X[None])[1][0]
+
+
+def _level_set(geo, side=1):
+    """The phi, negative in Omega_side, that the steps work with: from a level set or a smooth closed curve."""
+    if isinstance(geo, _Distance):
+        return geo
+    if not hasattr(geo, "closest"):
+        return geo if side == 1 else lambda X, Y: -geo(X, Y)
+    if not isinstance(geo, ParametricCurve) or isinstance(geo, CurvePiece):
+        raise ValueError(f"mesh_snapping: Gamma has to be a level set, a ParametricCurve or a BSplineCurve, not "
+                         f"{type(geo).__name__}" + ("; for corners use outline_mesh" if isinstance(geo, Outline) else ""))
+    return _Distance(geo if side == 1 else -geo)
+
+
 def _grad(phi, X, d=1e-6):
+    if isinstance(phi, _Distance):
+        return phi.grad(X)
     d *= max(1.0, np.linalg.norm(X))
     return np.array([(phi(X[0] + d, X[1]) - phi(X[0] - d, X[1])) / (2 * d),
                      (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)])
@@ -30,6 +64,8 @@ def _grad(phi, X, d=1e-6):
 
 def _project(phi, X, tol=1e-12, steps=50):
     """Newton projection onto {phi = 0} along grad phi (LevelSetCurve.project)."""
+    if isinstance(phi, _Distance):
+        return phi.project(X)
     for _ in range(steps):
         v = phi(*X)
         if abs(v) <= tol:
@@ -413,6 +449,7 @@ def check(mesh, phi, exempt=(), npts=17):
     elements, min angle (deg) over D_h, max phi on the faces of Gamma_h (_face_max), max |phi| at
     the vertices of Gamma_h not in exempt, max |phi| at all of them). exempt: vertices allowed
     off Gamma (mesh_snapping() sets mesh.off_gamma: inset vertices and those of refused cut edges)."""
+    phi = _level_set(phi)
     P = mesh.ngmesh.Coordinates()[:, :2].copy()
     tris = mesh.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1
     area, ang = _quality(P, tris)
@@ -461,10 +498,11 @@ def _face_max(phi, A, B, npts=17, iters=30):
 
 
 def _gamma_h_faces(tris, inD):
-    """The faces of Gamma_h (sorted vertex pairs): edges of exactly one element of D_h."""
-    e = np.sort(tris[inD][:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
-    e, c = np.unique(e, axis=0, return_counts=True)
-    return e[c == 1]
+    """The faces of Gamma_h (sorted vertex pairs): edges between an element of D_h and one outside it."""
+    e = np.sort(tris[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    e, i, c = np.unique(e, axis=0, return_inverse=True, return_counts=True)
+    inside = np.bincount(i.ravel(), np.repeat(inD, 3), len(e))
+    return e[(c == 2) & (inside == 1)]
 
 
 def h_kappa(mesh, phi, d=1e-4):
@@ -472,6 +510,7 @@ def h_kappa(mesh, phi, d=1e-4):
     curvature |div(grad phi / |grad phi|)| of the level sets of phi at the vertices of Gamma_h
     (central differences of step d), h the median edge length of the elements of D_h at
     Gamma_h (the nominal mesh size there; the 0.75 bound of mesh_snapping() was measured with it)."""
+    phi = _level_set(phi)
     P, tris = _arrays(mesh)
     inD = (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)
     V = np.unique(_gamma_h_faces(tris, inD))
@@ -494,6 +533,7 @@ def gap_stats(mesh, phi):
     """(h_Gamma, D, h_Gamma / h) for D_h = {phi < 0 at all vertices}: h_Gamma the longest face of
     Gamma_h, D the largest Euclidean distance from a vertex of Gamma_h to its projection onto
     Gamma (Newton along grad phi, an upper bound of its distance to Gamma), h as in h_kappa()."""
+    phi = _level_set(phi)
     P, tris = _arrays(mesh)
     P = P[:, :2]
     inD = (np.asarray(phi(P[:, 0], P[:, 1]))[tris] < 0).all(1)
@@ -507,23 +547,31 @@ def gap_stats(mesh, phi):
 
 
 def _grad_np(phi, X, d=1e-7):
+    if isinstance(phi, _Distance):
+        return phi.grad(X)
     return [(phi(X[0] + d, X[1]) - phi(X[0] - d, X[1])) / (2 * d),
             (phi(X[0], X[1] + d) - phi(X[0], X[1] - d)) / (2 * d)]
 
 
-def mesh_snapping(mesh, phi, min_angle=10.0, do_inset=True, do_smooth=True):
-    """Mesh snapping of a background mesh to Omega = {phi < 0}: snap_closest (guard min_angle,
+def mesh_snapping(mesh, geo, side=1, *, min_angle=10.0, do_inset=True, do_smooth=True):
+    """Mesh snapping of a background mesh to Omega = {phi < 0} (side=2: {phi > 0}): snap_closest (guard min_angle,
     degrees), then inset (Gamma_h inside Omega), then smooth; if cut edges were refused and
-    do_smooth, they are retried on the smoothed mesh (retry_refused), then inset and smooth again. phi: a callable phi(X, Y) that
-    accepts both numpy arrays and the ngsolve coordinates x, y, negative inside, smooth with
-    grad phi != 0 near Gamma; it need not be a distance. Warns when h kappa_max > 0.75 (the 30-degree bound on the angles of D_h is
-    claimed only below); raises RuntimeError if inset leaves Gamma_h outside Omega or inverts
-    an element. The mesh is modified in place; returns (the new Mesh, D_h = the elements with
-    phi < 0 at all vertices). The Mesh carries off_gamma (the vertices of Gamma_h allowed off
-    Gamma, for check()), refused_edges and h_kappa."""
+    do_smooth, they are retried on the smoothed mesh (retry_refused), then inset and smooth again.
+    geo: a level set phi(X, Y) that accepts both numpy arrays and the ngsolve coordinates x, y, negative
+    inside, smooth with grad phi != 0 near Gamma (it need not be a distance), or a ParametricCurve or
+    BSplineCurve (some seconds instead of tenths). mesh: straight triangles; it is not changed.
+    Returns (the new Mesh, D_h = the elements with all vertices in Omega). Warns when h kappa_max > 0.75 (the
+    30-degree bound on the angles of D_h is claimed only below); raises RuntimeError if inset leaves Gamma_h
+    outside Omega or inverts an element. The Mesh carries off_gamma (the vertices of Gamma_h allowed off
+    Gamma, for check()), refused_edges (cut edges with no end on Gamma) and h_kappa."""
+    if side not in (1, 2):
+        raise ValueError(f"side must be 1 ({{phi < 0}}) or 2 ({{phi > 0}}), not {side!r}")
+    if mesh.dim != 2 or len(mesh.ngmesh.Coordinates()) != mesh.nv or not (mesh.ngmesh.Elements2D().NumPy()["np"] == 3).all():
+        raise ValueError("mesh_snapping: the background mesh must consist of straight triangles")
+    phi = _level_set(geo, side)
+    mesh = Mesh(mesh.ngmesh.Copy())
     P0 = mesh.ngmesh.Coordinates().copy()
-    mesh, n, refused = snap_closest(mesh, phi, min_angle)
-    print(f"snap_closest: {n} vertices moved, {refused} cut edges refused", flush=True)
+    mesh = snap_closest(mesh, phi, min_angle)[0]
     hk, h, kappa = h_kappa(mesh, phi)
     if hk > 0.75:
         warnings.warn(f"h kappa_max = {hk:.2f} > 0.75 (h = {h:.3g}, kappa_max = {kappa:.3g}): the mesh "
@@ -535,8 +583,7 @@ def mesh_snapping(mesh, phi, min_angle=10.0, do_inset=True, do_smooth=True):
 
     def inset_step(mesh):
         P1 = mesh.ngmesh.Coordinates().copy()
-        mesh, b, m, inv = inset(mesh, phi, min_angle=min_angle)
-        print(f"inset: {m} vertices moved, max phi on Gamma_h {b:.1e}, {inv} inverted", flush=True)
+        mesh, b, _, inv = inset(mesh, phi, min_angle=min_angle)
         if b > 0 or inv:
             raise RuntimeError(f"inset left Gamma_h outside Omega (max phi {b:.1e}) or {inv} inverted")
         t = set(np.flatnonzero((mesh.ngmesh.Coordinates() != P1).any(1)).tolist())
@@ -547,21 +594,17 @@ def mesh_snapping(mesh, phi, min_angle=10.0, do_inset=True, do_smooth=True):
     if do_inset:
         mesh = inset_step(mesh)
     if do_smooth:
-        mesh, m = smooth(mesh, phi, P0, snapped=snapped)
-        print(f"smooth: {m} vertices moved", flush=True)
+        mesh = smooth(mesh, phi, P0, snapped=snapped)[0]
         if refused_edges:
             mesh, again, refused_edges = retry_refused(mesh, phi, refused_edges, snapped, min_angle)
-            print(f"retry_refused: {len(again)} vertices moved, {len(refused_edges)} cut edges still refused",
-                  flush=True)
             if again:
                 snapped.update(again)
                 off -= set(again)
                 off -= {v for v in list(off) if v not in snapped and not any(v in e for e in refused_edges)}
                 if do_inset:
                     mesh = inset_step(mesh)
-                mesh, m = smooth(mesh, phi, P0, snapped=snapped)
-                print(f"smooth: {m} vertices moved", flush=True)
+                mesh = smooth(mesh, phi, P0, snapped=snapped)[0]
     mesh.off_gamma = sorted(off)  # the vertices of Gamma_h allowed off Gamma (see check)
     mesh.refused_edges = refused_edges
     mesh.h_kappa = hk
-    return mesh, unfitted_domain(mesh, phi)[0]
+    return mesh, unfitted_domain(mesh, geo, side)[0]

@@ -155,7 +155,7 @@ def snapped(case, mesh, variant):
     every kidney mesh with h kappa_max <= 0.75 passes; 22.7 degrees at 1.07)."""
     name, _, c = variant.partition(":")
     if name in ("closest", "pclosest", "sclosest", "tclosest", "tsclosest"):
-        mesh, _ = mesh_snapping(mesh, es.EXAMPLES[es.CASES[case]], float(c) if c else 10.0,
+        mesh, _ = mesh_snapping(mesh, es.EXAMPLES[es.CASES[case]], min_angle=float(c) if c else 10.0,
                                 do_inset=name in ("tclosest", "tsclosest"),
                                 do_smooth=name in ("sclosest", "tsclosest"))
         return (mesh, *domain(case, mesh, "pruned" if name == "pclosest" else "unpruned"))
