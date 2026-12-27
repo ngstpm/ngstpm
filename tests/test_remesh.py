@@ -8,8 +8,9 @@ import numpy as np
 import pytest
 from ngsolve import (CF, H1, L2, FacetFESpace, GridFunction, InnerProduct, Integrate, VectorL2, dx, sin,
                      sqrt, x, y)
+from ngsolve.meshes import MakeStructured2DMesh
 
-from ngstpm import ParametricCurve, carry, equilateral_mesh, on_gamma, restrict, universal_mesh, values
+from ngstpm import ParametricCurve, carry, equilateral_mesh, on_gamma, restrict, snapped_domains, universal_mesh, values
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "examples"))
 import p_laplacian_tpm as example  # noqa: E402
@@ -212,3 +213,33 @@ def test_whole_space_is_zero_outside():
     u.Set(CF((1, x)))
     carry(u, D0, new, D1)
     assert np.isfinite(new.vec.FV().NumPy()).all() and norm(new, m1, ~D1) == 0
+
+
+def test_level_set_and_curve_agree():
+    """gamma= as a level set. Only the triangles beyond the old Gamma need a closest point (one near the centre of the
+    disk has none that Newton finds)."""
+    mesh = equilateral_mesh((-1.5, -1.5), (1.5, 1.5), 0.25)
+    old, new = disk(0, 0, 0.9), disk(0, 0, 1.0)
+    (m0, D0), (m1, D1) = universal_mesh(mesh, old), universal_mesh(mesh, new)
+    p = polynomial(2)(x, y)
+    u, v = GridFunction(L2(m0, order=2)), GridFunction(L2(m1, order=2))
+    u.Set(p)
+    for gamma in (old, lambda X, Y: sqrt(X * X + Y * Y) - 0.9):
+        assert carry(u, D0, v, D1, "polynomial", gamma=gamma).max() > 0.1
+        assert norm(v - p, m1, D1) < 1e-12
+
+
+def test_degenerate_triangles_outside_D():
+    """snapped_domains leaves triangles without area between its two sides."""
+    mesh = MakeStructured2DMesh(quads=False, nx=16, ny=16, mapping=lambda a, b: (3 * a - 1.5, 3 * b - 1.5))
+    m0, D0, _ = snapped_domains(mesh, lambda X, Y: sqrt(X * X + Y * Y) - 0.9)
+    V = m0.ngmesh.Coordinates()[m0.ngmesh.Elements2D().NumPy()["nodes"][:, :3].astype(int) - 1, :2]
+    area = abs((V[:, 1, 0] - V[:, 0, 0]) * (V[:, 2, 1] - V[:, 0, 1]) - (V[:, 1, 1] - V[:, 0, 1]) * (V[:, 2, 0] - V[:, 0, 0]))
+    assert area.min() < 1e-14
+    m1, D1 = universal_mesh(equilateral_mesh((-1.5, -1.5), (1.5, 1.5), 0.2),
+                            ParametricCurve(lambda t: (0.7 * np.cos(t), 0.7 * np.sin(t))))
+    u, new = GridFunction(L2(m0, order=1)), GridFunction(L2(m1, order=1))
+    u.Set(1 + x - 2 * y)
+    carry(u, D0, new, D1)
+    assert norm(new - (1 + x - 2 * y), m1, D1) < 1e-12
+    assert values(u, D0, np.array([[0.1, 0.2]]))[0, 0] == pytest.approx(0.7)

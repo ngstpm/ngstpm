@@ -83,23 +83,24 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
             raise RuntimeError("carry: shift turns a new triangle over")
     centroids = V[N.active].mean(axis=1)
     if outside == "zero":
-        source = None
+        nearest = None
     elif trace is not None:
         k = max(k, trace.space.globalorder)
         rule = IntegrationRule(TRIG, k + kn)
         xi, w = np.array([p[:2] for p in rule.points]), 2 * np.array(rule.weights)
         extension = _FaceTransfer(gradient, trace, O, D_old, k, facets)
-        source = extension.nearest(centroids)
+        nearest = extension.nearest
     elif gamma is None:
         faces = _Faces(O, D_old, facets)
-        source = faces.owner[faces.nearest(centroids)]
+        nearest = lambda X: faces.owner[faces.nearest(X)]
     else:
-        source = O.next_to(_closest(old.space.mesh, gamma), centroids)
+        closest = _closest(old.space.mesh, gamma)
+        nearest = lambda X: O.next_to(closest, X)
 
     if outside == "polynomial":
         extension = lambda e, X: _at(old, O, e, X)
     elif outside == "transfer" and trace is None:
-        extension = _Transfer(gradient, O, _closest(old.space.mesh, gamma), data, k)
+        extension = _Transfer(gradient, O, closest, data, k)
 
     dofs, uncovered = np.zeros((len(N.V), basis.n, old.dim)), np.zeros(len(N.V))
     for start in range(0, len(N.active), CHUNK):
@@ -117,9 +118,11 @@ def carry(old, D_old, new, D_new, outside="zero", *, gradient=None, gamma=None, 
         value = _at(old, O, own, X)
         rest = 1 - np.bincount(i, area, len(el))
         rest[rest < 1e-11] = 0
-        if source is not None:                                                     # E on K, minus E on the covered part
-            src = source[start:start + CHUNK]
+        if nearest is not None:                                                    # E on K, minus E on the covered part
             open_ = rest > 0
+            src = np.zeros(len(el), dtype=int)
+            if open_.any():
+                src[open_] = nearest(centroids[start:start + CHUNK][open_])
             use = open_[into]
             if use.any():
                 value[use] -= extension(src[into[use]], X[use])
@@ -176,7 +179,8 @@ class _Triangles:
             raise ValueError("carry: 2D meshes of straight triangles only")
         self.mesh, self.V = mesh, X[E["nodes"][:, :3].astype(int) - 1][:, :, :2]
         self.active = np.flatnonzero(np.array(list(D), dtype=bool))
-        self.inverse = np.linalg.inv(np.stack((self.V[:, 0] - self.V[:, 2], self.V[:, 1] - self.V[:, 2]), axis=2))
+        V, self.inverse = self.V[self.active], np.full((len(self.V), 2, 2), np.nan)     # others may have no area
+        self.inverse[self.active] = np.linalg.inv(np.stack((V[:, 0] - V[:, 2], V[:, 1] - V[:, 2]), axis=2))
 
     def reference(self, e, X):
         """Reference coordinates (n, 2) in the elements e (n,) of the points X (n, 2)."""
