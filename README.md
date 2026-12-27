@@ -39,12 +39,13 @@ pip install -e ".[test,examples]"
 
 The last line downloads NGSolve, compiles the C++ module (about half a
 minute) and installs `ngstpm` together with pytest and matplotlib (for the
-drawing example). Check the installation with the tests (about a minute;
-expect `186 passed, 10 skipped`):
+drawing example). Check the installation with some of the tests (half a minute):
 
 ```
-pytest
+pytest tests/test_universal.py tests/test_remesh.py tests/test_corners.py
 ```
+
+All of them, `pytest`, take most of an hour.
 
 Then run an example:
 
@@ -77,14 +78,15 @@ path is `g(*p.target)`. The `kind` says how `sigma` is chosen:
 | `"closest"` | the path ends at the closest point of `Gamma` (explicit geometries) |
 | `"facet-normal"` | the facet normal (level sets; legacy only: on unfitted meshes its paths can miss `Gamma`) |
 
-`import ngstpm` adds three methods to NGSolve trial functions (test
-functions are never extrapolated):
+`import ngstpm` adds four methods to NGSolve trial functions and expressions in
+them (test functions are never extrapolated):
 
 | | |
 |---|---|
 | `q.Extrapolate(target)` | `q` of the current element evaluated at `target` (default: `x`), also outside the element (polynomial extrapolation) |
 | `G.PathIntegral(p)` | `∫ G · dl` along the path from `x` to `p.target`; `G` any CF linear in trial functions, its coefficients evaluated along the path |
 | `u.Transfer(p, gradient=G)` | `u.Extrapolate() + G.PathIntegral(p)`: `u` moved to `p.target`, with `G ≈ grad u` |
+| `f.RegionIntegral(p)` | the integrand on `Gamma_h` whose integral is `∫ f` over the region between `Gamma_h` and `Gamma` that the paths sweep; `f` a CF, with trial functions or not |
 
 `shifted_eval(u, forth=d)` is the ngsxfem-compatible spelling of
 `u.Extrapolate(x + d)`. All are ordinary proxies, so they go straight into
@@ -100,6 +102,8 @@ of the element; mesh-boundary faces are left to NGSolve's `ds`):
 | `interior_ds(mesh, D)` | the faces with both neighbours in `D` |
 | `boundary_ds(mesh, D)` | `Gamma_h`: the faces with one neighbour in `D` |
 
+`boundary_facets(mesh, D)` gives `Gamma_h` as a facet BitArray, `restrict(fes, D)` the space with the dofs of `D` only.
+
 ```python
 p = transfer_paths(mesh, phi, D)
 dB = boundary_ds(mesh, D, bonus_intorder=b)
@@ -113,8 +117,8 @@ Everything works in 2D and 3D.
 ### Explicit geometries
 
 Instead of a level set, `Gamma` can be given explicitly; the object goes
-wherever `phi` does (`unfitted_domain`, `snapped_domains`, `transfer_paths`),
-and `-geometry` swaps the two sides as `-phi` does:
+wherever `phi` does (`mesh_snapping` takes the two curves only, and corners need
+`outline_mesh`, below), and `-geometry` swaps the two sides as `-phi` does:
 
 ```python
 geo = ParametricCurve(lambda t: (np.cos(t), np.sin(t)))    # closed curve, t in [0, 2 pi)
@@ -129,6 +133,23 @@ The path of `x` ends at the closest point of `Gamma` (for a cloud: on the
 tangent plane of the nearest cloud point), so `sigma` is also the normal of
 `Gamma` at the end of the path, and `h` must be below the reach of `Gamma`.
 A KD-tree is used when scipy is installed.
+
+### Which mesh
+
+Every function returns the element sets to use, and none changes the mesh it is given. `geo` is a level set or an
+explicit geometry; `side=2` is the outside.
+
+| | sides | `Gamma` | what it does | use it when |
+|---|---|---|---|---|
+| `unfitted_domain(mesh, geo, side)` → `D, gamma, ind` | one | any, 2D and 3D | nothing: the elements inside; gap O(h) | the mesh must stay as it is |
+| `snapped_domains(mesh, geo)` → `mesh, D1, D2` | both | smooth, 2D and 3D | cut elements collapse onto `Gamma`; gap O(h^2) | both sides on one mesh, or 3D |
+| `mesh_snapping(mesh, geo, side)` → `mesh, D` | one | smooth level set or curve, 2D | as `unfitted_domain`, vertices snapped to `Gamma` and smoothed | `D_h` must lie inside `Omega`; any triangle mesh |
+| `universal_mesh(mesh, geo, side)` → `mesh, D` | one | smooth, 2D | vertices of cut triangles go to `Gamma`; same connectivity; gap O(h^2) | the usual choice, also for moving domains |
+| `universal_domains(mesh, geo)` → `mesh, D1, D2` | both | smooth, 2D | the same, both sides sharing `Gamma_h` | an interface on one mesh |
+| `outline_mesh(mesh, outline, side)` → `mesh, D` | one | an `Outline`, 2D | new triangles near `Gamma`, a vertex on every corner; a mesh of this side only | `Gamma` has corners |
+
+After `outline_mesh` `Gamma_h` is part of the boundary of the mesh, so pass `facets=mesh.Boundaries("...")`, the
+names of the pieces, to `transfer_paths`, `boundary_ds`, `carry`, `values` and `on_gamma`.
 
 ### Universal meshes
 
@@ -167,8 +188,6 @@ and pass the two paths to `pair`.
   the problem lose its positivity, and computations with small time steps blow up.
   `split_degree=k` (both functions) puts one more vertex on `Gamma` on the faces that reach too
   far and cuts the two triangles at each in two; by default nothing is split.
-- `snapped_domains` differs: it moves all the vertices of the cut elements onto `Gamma` and
-  drops those elements.
 
 ### Moving domains
 
@@ -180,16 +199,17 @@ that the old one did not:
 mesh1, D1 = universal_mesh(background, gamma1)
 carry(u0, D0, u1, D1)                                                  # zero in the strip
 carry(u0, D0, u1, D1, "polynomial", gamma=gamma0)                      # the polynomial of the old element there
-carry(u0, D0, u1, D1, "transfer", gamma=gamma0, gradient=q0, data=g)   # transfer path from the old Gamma, u0 = g
+carry(u0, D0, u1, D1, "transfer", gamma=gamma0, gradient=-q0, data=g)  # transfer path from the old Gamma, u0 = g
 ```
 
-`carry` is the L2 projection, integrated exactly by cutting the new triangles
+`gradient` approximates `grad u0`, so it is minus the flux `q0 = -grad u0`; `data` is `g(X, Y)` on numpy arrays; `gamma0` is
+the old geometry. `None` for an element set means the whole mesh. `carry` is the L2 projection, integrated exactly by cutting the new triangles
 along the old mesh; the two meshes need nothing in common. With zero in the strip it never
 increases the L2 norm. 2D, straight triangles. `examples/p_laplacian_tpm.py` uses it for the
 p-Laplacian on a moving disk, with implicit Euler or Douglas-Rachford splitting.
 
 At an interface no value is known on `Gamma`; the path then starts on the old `Gamma_h`,
-`carry(u0, D0, u1, D1, "transfer", gradient=g0, trace=uhat0)`. `examples/moving_interface.py`
+`carry(u0, D0, u1, D1, "transfer", gradient=-q0, trace=uhat0)`. `examples/moving_interface.py`
 does this for a diffusion interface problem with one universal mesh per side, with or without
 convection, and has order `k + 1` with BDF(`k + 1`) and steps proportional to `h` (computed, not proved).
 
@@ -205,8 +225,8 @@ faces on two pieces.
 
 ```python
 g = Outline([CurvePiece("bottom", lambda t: (t, 0*t)), CurvePiece("arc", ...), ...])
-inside = outline_mesh(background, g, side=1)        # the whole mesh is D_h; side=2 for the outside
-paths = transfer_paths(inside, g, whole_mesh(inside), facets=inside.Boundaries("bottom|arc"))
+mesh, D = outline_mesh(background, g, side=1)       # a mesh of the inside, D all of it; side=2 for the outside
+p = transfer_paths(mesh, g, D, facets=mesh.Boundaries("bottom|arc"))
 ```
 
 These are rules that worked, without theory. `examples/turek_hron_fsi.py` runs the Turek-Hron benchmark (CFD1-3,
